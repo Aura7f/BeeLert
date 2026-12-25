@@ -1,7 +1,8 @@
 services:
   - type: web
-    name: beelert-bot-service
-    env: node
+    name: beelert-v2
+    runtime: node
+    rootDir: v2
     region: singapore
     plan: free
     buildCommand: npm install
@@ -9,17 +10,13 @@ services:
     envVars:
       - key: NODE_VERSION
         value: 20.18.0
-      - key: PORT
-        value: 3000
       - key: BOT_TOKEN
-        sync: false
-      - key: OPENROUTER_API_KEY
         sync: false
       - key: SUPABASE_URL
         sync: false
       - key: SUPABASE_KEY
         sync: false
-      - key: PROGRAMMING_SERVER_ID
+      - key: OPENROUTER_API_KEY
         sync: false
-      - key: PROGRAMMING_CHANNEL_ID
-        sync: false
+      - key: PORT
+        value: 3000
