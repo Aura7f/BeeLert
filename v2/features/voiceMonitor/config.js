@@ -58,7 +58,10 @@ async function loadDatabaseConfig(supabaseClient) {
     const row = data[0];
     const clanServerId = row.voice_report_server_id || row.clan_server_id;
     if (clanServerId) cfg.clanServerId = String(clanServerId).trim();
-    if (row.report_channel_id) cfg.reportChannelId = String(row.report_channel_id).trim();
+    // NOTE: row.report_channel_id is intentionally IGNORED — the daily voice
+    // report posts to the meeting summary channel (config.meetingSummaryChannelId,
+    // also cfg.reportChannelId from build()), which is the single report home
+    // for meetings + voice monitor. DB row value no longer takes effect.
     if (row.main_server_id) cfg.mainServerId = String(row.main_server_id).trim();
     if (row.cron_schedule) cfg.reportCron = String(row.cron_schedule).trim();
 

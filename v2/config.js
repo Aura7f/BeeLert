@@ -7,6 +7,18 @@ const str = (value, fallback = '') => {
   return v || fallback;
 };
 
+// Schedule-meet channels: ONE env var, comma-separated list allowed so the
+// bot can run the meeting panel/wizard in several servers at once, e.g.
+// SCHEDULE_MEET_CHANNEL_ID=111,222 (SCHEDULE_MEET_CHANNEL_IDS also accepted).
+const scheduleMeetChannelIds = str(
+  process.env.SCHEDULE_MEET_CHANNEL_IDS || process.env.SCHEDULE_MEET_CHANNEL_ID,
+  '1443135153185493033',
+).split(',').map((s) => s.trim()).filter(Boolean);
+
+// Meeting summary channel: scheduled-meeting reports AND voice-monitor daily
+// report both post here (owner decision — no separate REPORT_CHANNEL_ID).
+const meetingSummaryChannelId = str(process.env.MEETING_SUMMARY_CHANNEL_ID, '1442861248285773924');
+
 const config = {
   token: str(process.env.BOT_TOKEN || process.env.DISCORD_TOKEN),
   port: Number(process.env.PORT) || 3000,
@@ -17,10 +29,16 @@ const config = {
     process.env.DISCORD_API_PROXY || process.env.DISCORD_PROXY_URL || 'https://discord.com/api'
   ).replace(/\/+$/, ''),
 
-  // New-portal DB connection (Supabase). Point these at the v2 portal DB.
+  // New-portal DB connection (Supabase, default public schema).
+  // Accepts the portal's NEXT_PUBLIC_* names too.
   supabase: {
-    url: str(process.env.SUPABASE_URL).replace(/\/+$/, ''),
-    key: str(process.env.SUPABASE_KEY || process.env.SUPABASE_ANON_KEY),
+    url: str(process.env.SUPABASE_URL || process.env.NEXT_PUBLIC_SUPABASE_URL).replace(/\/+$/, ''),
+    key: str(
+      process.env.SUPABASE_KEY ||
+      process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY ||
+      process.env.SUPABASE_ANON_KEY ||
+      process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY,
+    ),
   },
 
   openRouter: {
@@ -29,12 +47,15 @@ const config = {
   },
 
   generalChannelId: str(process.env.CHANNEL_ID, '1350324320496255102'),
+  // Deploy/startup announcement channel (defaults to general channel).
+  startupChannelId: str(process.env.STARTUP_CHANNEL_ID || process.env.CHANNEL_ID, '1350324320496255102'),
   geminiChannelId: str(process.env.GEMINI_CHANNEL_ID),
   welcomeChannelId: str(process.env.WELCOME_CHANNEL_ID, '1438532221697921106'),
-  scheduleMeetChannelId: str(process.env.SCHEDULE_MEET_CHANNEL_ID, '1443135153185493033'),
-  meetingSummaryChannelId: str(process.env.MEETING_SUMMARY_CHANNEL_ID, '1442861248285773924'),
+  // First schedule channel (back-compat single value) + full list (multi-server).
+  scheduleMeetChannelId: scheduleMeetChannelIds[0] || '1443135153185493033',
+  scheduleMeetChannelIds: scheduleMeetChannelIds.length ? scheduleMeetChannelIds : ['1443135153185493033'],
+  meetingSummaryChannelId,
 
-  guestRoleId: str(process.env.GUEST_ROLE_ID, '1438467762929537076'),
   clanRoleId: str(process.env.CLAN_ROLE_ID, '1350325011826868305'),
   roleName: str(process.env.ROLE_NAME, 'Basher'),
 
@@ -63,7 +84,8 @@ const config = {
   voiceMonitor: {
     mainServerId: str(process.env.MAIN_SERVER_ID, '1163002451746623528'),
     clanServerId: str(process.env.VOICE_REPORT_SERVER_ID || process.env.CLAN_SERVER_ID, '1551622661254291578'),
-    reportChannelId: str(process.env.REPORT_CHANNEL_ID, '1555597926510887012'),
+    // Daily voice report posts to the meeting summary channel (by design).
+    reportChannelId: meetingSummaryChannelId,
     clans: [
       { key: 'AURA', name: 'AURA', emoji: '🟢', channelId: str(process.env.AURA_VC_ID, '1497644357870682324') },
       { key: 'BELMONT', name: 'BELMONT', emoji: '🔵', channelId: str(process.env.BELMONT_VC_ID, '1497644587974394087') },

@@ -2,6 +2,7 @@
 const cron = require('node-cron');
 const { EmbedBuilder } = require('discord.js');
 const { getConfig } = require('./config');
+const rootConfig = require('../../config');
 const db = require('./db');
 const tracker = require('./tracker');
 const { istDateString } = require('../../lib/time');
@@ -95,8 +96,12 @@ async function generateAndSendDailyReport(client) {
     let channel = null;
     try { channel = await client.channels.fetch(cfg.reportChannelId); } catch { channel = null; }
     if (!channel) return fail(`report channel ${cfg.reportChannelId} not found`);
-    // Destination must be the clan server and never the main server.
-    if (!channel.guild || channel.guild.id !== cfg.clanServerId || channel.guild.id === cfg.mainServerId) {
+    // Destination: the meeting summary channel (by design — shared report home
+    // for meetings + voice monitor), so its guild is exempt from the clan-server
+    // check below. Any other report channel must be in the clan server and
+    // never the main server.
+    const isMeetingSummaryChannel = String(cfg.reportChannelId) === String(rootConfig.meetingSummaryChannelId || '');
+    if (!channel.guild || (!isMeetingSummaryChannel && (channel.guild.id !== cfg.clanServerId || channel.guild.id === cfg.mainServerId))) {
       return fail(`report channel guild ${channel.guild?.id || 'none'} != clan server ${cfg.clanServerId} (or is main server)`);
     }
 

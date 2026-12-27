@@ -1,12 +1,11 @@
 // Personal daily DM reminders: !reminder guided setup + natural-language
-// ("remind me at 9 PM") + pause/resume/change/stop. Persisted in
-// daily_reminders (new-portal DB) with a local JSON fallback.
+// ("remind me at 9 PM") + pause/resume/change/stop. Persisted ONLY in
+// daily_reminders (new-portal DB) - no local JSON fallback. If the DB
+// is not configured/reachable, reminders live in memory for this process
+// only and are lost on restart.
 const cron = require('node-cron');
 const db = require('../db');
-const store = require('../lib/store');
 const { istHHMM, istDateString } = require('../lib/time');
-
-const FILE = 'personal-reminders.json';
 const DEFAULT_MESSAGE =
   '⏰ **Daily Progress Reminder!**\n\n' +
   'Time to post your daily progress! 📝\n\n' +
@@ -84,24 +83,23 @@ function parseReminderRequest(text) {
 // ---------- persistence ----------
 async function load() {
   reminders.clear();
-  const local = store.load(FILE, []);
-  for (const r of local || []) if (r?.userId) reminders.set(r.userId, r);
   const c = db.getClient();
-  if (c) {
-    try {
-      const { data, error } = await c.from('daily_reminders').select('user_id,time,custom_message,is_active');
-      if (error) throw error;
-      for (const row of data || []) {
-        reminders.set(row.user_id, { userId: row.user_id, time: row.time, customMessage: row.custom_message || null, active: row.is_active !== false });
-      }
-    } catch (err) { console.warn('[PersonalReminders] DB load failed, local only:', err.message); }
+  if (!c) {
+    console.warn('[PersonalReminders] DB not configured - reminders are in-memory ONLY (lost on restart)');
+    return;
   }
+  try {
+    const { data, error } = await c.from('daily_reminders').select('user_id,time,custom_message,is_active');
+    if (error) throw error;
+    for (const row of data || []) {
+      reminders.set(row.user_id, { userId: row.user_id, time: row.time, customMessage: row.custom_message || null, active: row.is_active !== false });
+    }
+  } catch (err) { console.warn('[PersonalReminders] DB load failed, starting empty:', err.message); }
   console.log(`[PersonalReminders] Loaded ${reminders.size} reminder(s)`);
 }
 
 async function save(userId) {
   const r = reminders.get(userId);
-  store.save(FILE, [...reminders.values()]);
   const c = db.getClient();
   if (!c || !r) return;
   try {
@@ -110,15 +108,14 @@ async function save(userId) {
       { onConflict: 'user_id' },
     );
     if (error) throw error;
-  } catch (err) { console.warn('[PersonalReminders] DB save failed:', err.message); }
+  } catch (err) { console.warn('[PersonalReminders] DB save failed (kept in memory only):', err.message); }
 }
 
 async function remove(userId) {
   reminders.delete(userId);
-  store.save(FILE, [...reminders.values()]);
   const c = db.getClient();
   if (!c) return;
-  try { await c.from('daily_reminders').delete().eq('user_id', userId); } catch { /* local already saved */ }
+  try { await c.from('daily_reminders').delete().eq('user_id', userId); } catch { /* in-memory already removed */ }
 }
 
 // ---------- delivery ----------

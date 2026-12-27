@@ -2,7 +2,7 @@
 // client, feature wiring, dispatchers, resilient login loop.
 // v1 (with programming challenges, voice points, clan audio, dashboards,
 // instance lock) is archived in ../v1.
-require('dotenv').config();
+require('dotenv').config({ path: require('path').join(__dirname, '.env') });
 try { require('dns').setDefaultResultOrder('ipv4first'); } catch { /* older Node */ }
 
 const http = require('http');
@@ -20,6 +20,7 @@ const aiChat = require('./features/aiChat');
 const meetings = require('./features/meetings');
 const wishes = require('./features/wishes');
 const welcome = require('./features/welcome');
+const startup = require('./features/startup');
 const commands = require('./features/commands');
 const progressReminder = require('./features/progressReminder');
 const voiceMonitor = require('./features/voiceMonitor');
@@ -82,6 +83,7 @@ client.once(Events.ClientReady, async () => {
   botStatus.connectedAt = new Date().toISOString();
   botStatus.discordError = null;
   console.log(`✅ Logged in as ${client.user.tag} (guilds: ${client.guilds.cache.size})`);
+  await startup.sendStartupMessage(client);
   if (config.discordApiBase !== 'https://discord.com/api') {
     console.log(`[Discord] REST proxy base: ${config.discordApiBase}`);
   }

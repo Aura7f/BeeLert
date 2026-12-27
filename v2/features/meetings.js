@@ -13,6 +13,50 @@ const WIZARD_TIMEOUT = 2 * 60 * 1000, MIN_LOUNGE_MS = 10 * 60 * 1000, PRE_START_
 const { Scheduled, Active, Completed, Canceled } = GuildScheduledEventStatus;
 const EPH = MessageFlags ? MessageFlags.Ephemeral : undefined;
 const VOICE_CHANNELS = config.meetingVoiceChannels || [];
+
+// Multi-server schedule channels: SCHEDULE_MEET_CHANNEL_ID may hold several
+// comma-separated channel ids (one per server). Panel + wizard run in each.
+const SCHEDULE_CHANNEL_IDS = new Set(
+  ((config.scheduleMeetChannelIds && config.scheduleMeetChannelIds.length
+    ? config.scheduleMeetChannelIds : [config.scheduleMeetChannelId]) || []).map(String).filter(Boolean),
+);
+const isScheduleChannel = (id) => !!id && SCHEDULE_CHANNEL_IDS.has(String(id));
+// Per-guild voice channel lists: the schedule channel the user is in decides
+// the server. If that guild's own channel list contains any configured VC id,
+// it IS the configured (home) guild -> use the configured list as-is.
+// Otherwise use THAT guild's voice channels dynamically. A guild whose
+// channels can't be listed yet (empty cache at startup, fetch failed) falls
+// back to the configured list for that call only and is NOT cached, so the
+// next panel/wizard retries instead of pinning the wrong server's list.
+const guildVcCache = new Map(); // guildId -> successfully resolved list only
+async function voiceChannelsForGuild(guild) {
+  if (!guild?.id || !VOICE_CHANNELS.length) return VOICE_CHANNELS;
+  if (guildVcCache.has(guild.id)) return guildVcCache.get(guild.id);
+  let result = null;
+  try {
+    let chans = collectionValues(guild.channels?.cache);
+    if (!chans.length && typeof guild.channels?.fetch === 'function') {
+      try { chans = collectionValues(await guild.channels.fetch()); } catch { /* retry next call */ }
+    }
+    const ids = new Set(chans.map((c) => String(c?.id || '')));
+    if (VOICE_CHANNELS.some((vc) => ids.has(String(vc.id)))) {
+      result = VOICE_CHANNELS; // this guild owns the configured VCs
+    } else if (chans.length) {
+      const vcs = chans
+        .filter((c) => c && (c.type === 2 || c.type === 'GUILD_VOICE'))
+        .sort((a, b) => (a.position ?? 0) - (b.position ?? 0))
+        .map((c) => ({ id: String(c.id), name: c.name || 'Voice' }));
+      if (vcs.length) result = vcs; // this guild's own voice channels
+    }
+  } catch { result = null; }
+  if (!result) {
+    logErr(`voiceChannelsForGuild: channels not listable yet for guild ${guild.id}, using configured list this once (retrying next time)`);
+    return VOICE_CHANNELS;
+  }
+  guildVcCache.set(guild.id, result);
+  log(`VC list for guild ${guild.id}: ${result === VOICE_CHANNELS ? 'configured' : `${result.length} dynamic`} channel(s)`);
+  return result;
+}
 let client = null, cronRegistered = false, ticking = false, localSeq = 0;
 const meetings = new Map(); // id -> meeting record (see registerMeeting)
 const wizards = new Map(); // userId -> wizard session
@@ -92,14 +136,15 @@ function parseTimeOfDay(input) { // "8:00 PM" | "8 PM" | "20:00" | "8"
   } else if (hour > 23) return null;
   return { hour, minute };
 }
-function resolveVoiceChannel(input) {
+function resolveVoiceChannel(input, channels) {
+  const list = channels && channels.length ? channels : VOICE_CHANNELS;
   if (input == null) return null;
   const raw = String(input).trim();
-  if (/^\d+$/.test(raw)) { const n = Number(raw); return n >= 1 && n <= VOICE_CHANNELS.length ? VOICE_CHANNELS[n - 1] : null; }
+  if (/^\d+$/.test(raw)) { const n = Number(raw); return n >= 1 && n <= list.length ? list[n - 1] : null; }
   const norm = (s) => String(s || '').toLowerCase().replace(/[^a-z0-9]/g, '');
   const want = norm(raw);
-  return want ? (VOICE_CHANNELS.find((c) => norm(c.name) === want)
-    || VOICE_CHANNELS.find((c) => norm(c.name).includes(want) || want.includes(norm(c.name))) || null) : null;
+  return want ? (list.find((c) => norm(c.name) === want)
+    || list.find((c) => norm(c.name).includes(want) || want.includes(norm(c.name))) || null) : null;
 }
 const fmtTime = (ms) => new Intl.DateTimeFormat('en-IN', { timeZone: 'Asia/Kolkata', hour: '2-digit', minute: '2-digit', hour12: true }).format(new Date(ms));
 const fmtDateTime = (ms) => new Intl.DateTimeFormat('en-IN', { timeZone: 'Asia/Kolkata', day: '2-digit', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit', hour12: true }).format(new Date(ms));
@@ -295,10 +340,11 @@ function panelRow() {
     new ButtonBuilder().setCustomId('start_wizard').setLabel('💬 Step-by-Step').setStyle(ButtonStyle.Success),
     new ButtonBuilder().setCustomId('view_meetings').setLabel('📋 View Meetings').setStyle(ButtonStyle.Secondary));
 }
-async function postPanel() {
-  const channel = await fetchChannel(config.scheduleMeetChannelId);
-  if (!channel?.send) { logErr('panel: schedule channel unavailable'); return; }
-  const list = VOICE_CHANNELS.map((c, i) => `${i + 1}. ${c.name}`).join('\n');
+async function postPanelForChannel(channelId) {
+  const channel = await fetchChannel(channelId);
+  if (!channel?.send) { logErr('panel: schedule channel unavailable', channelId); return; }
+  const vcs = await voiceChannelsForGuild(channel.guild);
+  const list = vcs.map((c, i) => `${i + 1}. ${c.name}`).join('\n');
   const payload = {
     embeds: [new EmbedBuilder().setTitle('📅 MEETING SCHEDULER').setColor(0x5865f2)
       .setDescription('**Two ways to schedule:**\n📝 **Use Form** — quick modal form\n💬 **Step-by-Step** — guided chat wizard (or just type in this channel)\n📋 **View Meetings** — upcoming / live meetings\n\n**Voice channels:**\n' + list)],
@@ -314,7 +360,13 @@ async function postPanel() {
     if (existing) { log('panel already present, skipping'); return; }
   } catch (e) { logErr('panel refresh check failed, posting fresh:', e.message); }
   await channel.send(payload);
-  log('panel posted');
+  log('panel posted in', channelId);
+}
+// Panel in EVERY configured schedule channel (multi-server: one per guild).
+async function postPanel() {
+  for (const id of SCHEDULE_CHANNEL_IDS) {
+    try { await postPanelForChannel(id); } catch (e) { logErr('panel posting failed for', id, ':', e.message); }
+  }
 }
 const eventMs = (v) => (v == null ? null : typeof v === 'number' ? v : v instanceof Date || typeof v?.getTime === 'function'
   ? v.getTime() : (Number.isNaN(Date.parse(String(v))) ? null : Date.parse(String(v))));
@@ -392,6 +444,9 @@ async function wizardSend(session, channel, text, isError = false) {
   return msg;
 }
 async function wizardPrompt(session, channel) {
+  if (session.step === 'channel' && !session.vcList) {
+    session.vcList = await voiceChannelsForGuild(channel?.guild);
+  }
   const ft = (t) => (t ? `${t.hour % 12 || 12}:${String(t.minute).padStart(2, '0')} ${t.hour >= 12 ? 'PM' : 'AM'}` : '');
   const d = session.date ? `${session.date.day}/${session.date.month}/${session.date.year}` : null;
   const head = (n) => `📅 **Meeting Scheduler** - Step ${n}/5\n\n`;
@@ -400,7 +455,7 @@ async function wizardPrompt(session, channel) {
     date: `${head(2)}Topic: **${session.title}**\n\n📆 **When is the meeting?**\n• \`today\`\n• \`tomorrow\`\n• \`DD/MM\` or \`DD/MM/YYYY\`\n\n_Type \`cancel\` to exit_`,
     start_time: `${head(3)}Topic: **${session.title}**\nDate: **${d}**\n\n⏰ **START time? (IST)** • \`8 PM\` • \`8:30 PM\` • \`20:00\`\n\n_Type \`cancel\` to exit_`,
     end_time: `${head(4)}Topic: **${session.title}**\nDate: **${d}**\nStart: **${ft(session.start)} IST**\n\n⏰ **END time? (IST)** • \`10 PM\` • \`22:00\`\n\n_Type \`cancel\` to exit_`,
-    channel: `${head(5)}Topic: **${session.title}**\nDate: **${d}**\nTime: **${ft(session.start)} - ${ft(session.end)} IST**\n\n📍 **Which voice channel?**\n${VOICE_CHANNELS.map((c, i) => `• \`${i + 1}\` - ${c.name}`).join('\n')}\n\n_Type \`cancel\` to exit_`,
+    channel: `${head(5)}Topic: **${session.title}**\nDate: **${d}**\nTime: **${ft(session.start)} - ${ft(session.end)} IST**\n\n📍 **Which voice channel?**\n${(session.vcList || VOICE_CHANNELS).map((c, i) => `• \`${i + 1}\` - ${c.name}`).join('\n')}\n\n_Type \`cancel\` to exit_`,
   };
   return wizardSend(session, channel, texts[session.step] || texts.title);
 }
@@ -445,7 +500,7 @@ async function completeWizard(message, userId, session, vc) {
 async function handleMessage(message) {
   let hadSession = false;
   try {
-    if (!message?.channel || message.channel.id !== config.scheduleMeetChannelId) return false;
+    if (!message?.channel || !isScheduleChannel(message.channel.id)) return false;
     if (message.author?.bot) return false;
     const userId = message.author?.id || message.authorId;
     if (!userId) return false;
@@ -483,8 +538,9 @@ async function handleMessage(message) {
       if (!t) { await err('Invalid time. Try: `10 PM`, `10:30 PM`, or `22:00`'); return true; }
       session.end = t; session.step = 'channel';
     } else if (session.step === 'channel') {
-      const vc = resolveVoiceChannel(trimmed);
-      if (!vc) { await err(`Invalid channel. Enter 1-${VOICE_CHANNELS.length} or a channel name.`); return true; }
+      const vcList = session.vcList || await voiceChannelsForGuild(message.guild);
+      const vc = resolveVoiceChannel(trimmed, vcList);
+      if (!vc) { await err(`Invalid channel. Enter 1-${vcList.length} or a channel name.`); return true; }
       await completeWizard(message, userId, session, vc);
       return true;
     }
@@ -493,15 +549,16 @@ async function handleMessage(message) {
   } catch (e) { logErr('handleMessage failed:', e.message); return hadSession; }
 }
 
-function buildScheduleModal() {
+function buildScheduleModal(channels) {
+  const vcs = channels && channels.length ? channels : VOICE_CHANNELS;
   const row = (input) => new ActionRowBuilder().addComponents(input);
   const ti = (id, label, ph, req, max) => new TextInputBuilder().setCustomId(id).setLabel(label)
     .setStyle(TextInputStyle.Short).setPlaceholder(ph).setRequired(req).setMaxLength(max);
   return new ModalBuilder().setCustomId('schedule_modal').setTitle('📅 Schedule a Meeting')
     .addComponents(
       row(ti('meeting_topic', 'Meeting Topic', 'Daily Standup', true, 100)),
-      row(ti('meeting_channel', `Channel (1-${VOICE_CHANNELS.length})`,
-        VOICE_CHANNELS.map((c, i) => `${i + 1}=${c.name}`).join(' ').slice(0, 100), true, 30)),
+      row(ti('meeting_channel', `Channel (1-${vcs.length})`,
+        vcs.map((c, i) => `${i + 1}=${c.name}`).join(' ').slice(0, 100), true, 30)),
       row(ti('meeting_date', 'Date (DD/MM/YYYY) - blank = today', '25/12/2026', false, 10)),
       row(ti('meeting_start_time', 'Start Time (e.g. 8:00 PM)', '8:00 PM', true, 15)),
       row(ti('meeting_end_time', 'End Time (e.g. 10:00 PM)', '10:00 PM', true, 15)));
@@ -517,8 +574,9 @@ async function handleModalSubmit(i) {
   const fail = (t) => safeReply(i, { content: `❌ ${t}`, flags: EPH });
   const topic = getField(i, 'meeting_topic').trim();
   if (!topic) return fail('Please enter a meeting topic.');
-  const vc = resolveVoiceChannel(getField(i, 'meeting_channel'));
-  if (!vc) return fail(`Invalid channel. Enter 1-${VOICE_CHANNELS.length}:\n${VOICE_CHANNELS.map((c, x) => `${x + 1}. ${c.name}`).join('\n')}`);
+  const vcList = await voiceChannelsForGuild(i.guild);
+  const vc = resolveVoiceChannel(getField(i, 'meeting_channel'), vcList);
+  if (!vc) return fail(`Invalid channel. Enter 1-${vcList.length}:\n${vcList.map((c, x) => `${x + 1}. ${c.name}`).join('\n')}`);
   const dateRaw = getField(i, 'meeting_date').trim();
   const date = dateRaw ? parseDateInput(dateRaw) : parseDateInput('today');
   if (!date) return fail('Invalid date format. Use: **DD/MM/YYYY** (or leave blank for today)');
@@ -565,7 +623,11 @@ async function handleInteraction(i) {
     if (isModal && i.customId === 'schedule_modal') { handled = true; return await handleModalSubmit(i); }
     if (!isBtn && !i.customId) return false;
     const id = String(i.customId || '');
-    if (id === 'schedule_meeting') { handled = true; await i.showModal(buildScheduleModal()); return true; }
+    if (id === 'schedule_meeting') {
+      handled = true;
+      await i.showModal(buildScheduleModal(await voiceChannelsForGuild(i.guild)));
+      return true;
+    }
     if (id === 'start_wizard') {
       handled = true;
       const userId = i.user?.id;
@@ -694,5 +756,5 @@ function getMeetings() {
 module.exports = {
   init, onReady, handleMessage, handleInteraction, handleVoiceState,
   deleteBotVoiceEvents, getMeetings,
-  parseDMY, parseTimeOfDay, parseDateInput, resolveVoiceChannel, BOT_TAG, // helpers
+  parseDMY, parseTimeOfDay, parseDateInput, resolveVoiceChannel, voiceChannelsForGuild, isScheduleChannel, BOT_TAG, // helpers
 };
