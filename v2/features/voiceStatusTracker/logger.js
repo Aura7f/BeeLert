@@ -8,13 +8,14 @@ const STYLES = {
   created: { color: 0x10b981, title: '🟢 Status Set' },
   edited: { color: 0x3b82f6, title: '✏️ Status Edited' },
   cleared: { color: 0xef4444, title: '🗑️ Status Cleared' },
+  blocked: { color: 0xf59e0b, title: '🚫 Unauthorized Status Change' },
 };
 
 const asList = (...vals) => vals.find(Array.isArray) || [];
 
-function buildStatusEmbed({ channel, channelId, channelName, actor, diff, oldStatus, newStatus, timestamp = Date.now() }) {
+function buildStatusEmbed({ channel, channelId, channelName, actor, diff, oldStatus, newStatus, blocked = false, verification = null, reverted = null, revertError = null, timestamp = Date.now() }) {
   const action = diff?.action || 'edited';
-  const style = STYLES[action] || STYLES.edited;
+  const style = blocked ? STYLES.blocked : (STYLES[action] || STYLES.edited);
   const id = channelId || channel?.id || '';
   const name = channelName || (typeof channel === 'object' ? channel?.name : null) || 'Voice Channel';
   const unix = Math.floor(timestamp / 1000);
@@ -31,18 +32,32 @@ function buildStatusEmbed({ channel, channelId, channelName, actor, diff, oldSta
     ? `${actor.mention} (\`${actor.tag}\`)`
     : '`Unknown` *(not verified via audit logs)*';
 
+  const fields = [
+    { name: 'Voice Channel', value: id ? `<#${id}> (\`${name}\`)` : `\`${name}\``, inline: true },
+    { name: 'Verified Actor', value: actorText, inline: true },
+    { name: 'Time', value: `<t:${unix}:R>`, inline: true },
+    { name: 'Previous Status', value: oldStatus ? `\`\`\`\n${oldStatus}\n\`\`\`` : '*None*', inline: false },
+    { name: 'New Status', value: newStatus ? `\`\`\`\n${newStatus}\n\`\`\`` : '*None (cleared)*', inline: false },
+    { name: 'Emoji Changes', value: emojiLines.length ? emojiLines.join('\n') : 'None', inline: false },
+  ];
+  if (blocked) {
+    const verificationText = verification === 'non-clan'
+      ? '🚫 Not a clan member (not in DB)'
+      : '⚠️ Unverified actor';
+    const actionText = verification === 'non-clan'
+      ? (reverted ? '↩️ Reverted to previous status' : `❌ Revert failed${revertError ? `: ${revertError}` : ''}`)
+      : 'Logged only — not reverted (actor unverified)';
+    fields.push(
+      { name: 'Verification', value: verificationText, inline: true },
+      { name: 'Action Taken', value: actionText, inline: true },
+    );
+  }
+
   return new EmbedBuilder()
     .setColor(style.color)
     .setTitle(style.title)
     .setTimestamp(new Date(timestamp))
-    .addFields(
-      { name: 'Voice Channel', value: id ? `<#${id}> (\`${name}\`)` : `\`${name}\``, inline: true },
-      { name: 'Verified Actor', value: actorText, inline: true },
-      { name: 'Time', value: `<t:${unix}:R>`, inline: true },
-      { name: 'Previous Status', value: oldStatus ? `\`\`\`\n${oldStatus}\n\`\`\`` : '*None*', inline: false },
-      { name: 'New Status', value: newStatus ? `\`\`\`\n${newStatus}\n\`\`\`` : '*None (cleared)*', inline: false },
-      { name: 'Emoji Changes', value: emojiLines.length ? emojiLines.join('\n') : 'None', inline: false },
-    );
+    .addFields(fields);
 }
 
 async function send(client, data = {}) {

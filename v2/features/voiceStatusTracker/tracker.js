@@ -1,6 +1,7 @@
 // VC status tracker engine: cache -> diff -> dedup -> audit actor -> log embed.
 // Config points (TODO(owner)): config.vcStatusTracker.{enabled,channelIds,auditWindowSec,dedupWindowMs}.
 const rootConfig = require('../../config');
+const db = require('../../db');
 const { diffStatus } = require('./parser');
 const { resolveActor } = require('./audit');
 const logger = require('./logger');
@@ -33,6 +34,22 @@ function normalizePacket(packet) {
   };
 }
 
+async function findClanMember(actorId) {
+  try {
+    if (!db.isConfigured()) return { configured: false, found: false };
+    const c = db.getClient();
+    if (!c) return { configured: false, found: false };
+    const { data, error } = await c.from('users')
+      .select('discord_user_id,display_name,handle,role')
+      .eq('discord_user_id', String(actorId))
+      .maybeSingle();
+    if (error) return { configured: true, found: false, error };
+    return { configured: true, found: Boolean(data), user: data || null };
+  } catch (err) {
+    return { configured: true, found: false, error: err.message };
+  }
+}
+
 async function handleStatusChange(client, packet) {
   try {
     if (packet?.t && packet.t !== 'VOICE_CHANNEL_STATUS_UPDATE') return { processed: false, reason: 'not a status update' };
@@ -55,10 +72,49 @@ async function handleStatusChange(client, packet) {
     const guild = channel?.guild || (guildId ? client?.guilds?.cache?.get(guildId) : null) || null;
 
     const actor = await resolveActor(guild, String(channelId), diff.action);
-    const logResult = await logger.send(client, { guild, channel, actor, diff, oldStatus: oldStatus || null, newStatus: newStatus || null });
 
+    // Our own revert (or any bot self-change): accept silently, never loop/log.
+    if (actor?.id && client?.user?.id && String(actor.id) === String(client.user.id)) {
+      statusCache.set(String(channelId), newStatus ? String(newStatus) : null);
+      return { processed: false, reason: 'bot self change ignored', channelId, diff, actor };
+    }
+
+    // Clan gate: only public.users rows (discord_user_id) may change VC status.
+    let verification = 'unverified';
+    let dbUser = null;
+    if (actor?.id) {
+      const lookup = await findClanMember(actor.id);
+      if (lookup.found) { verification = 'clan'; dbUser = lookup.user; }
+      else if (lookup.configured && !lookup.error) verification = 'non-clan';
+    }
+
+    if (verification === 'non-clan') {
+      let reverted = false;
+      let revertError = null;
+      try {
+        if (typeof channel?.setStatus === 'function') {
+          await channel.setStatus(oldStatus || null, 'Reverted: VC status can only be changed by clan members');
+          reverted = true;
+        } else {
+          revertError = 'channel.setStatus unavailable';
+        }
+      } catch (err) {
+        revertError = err.message;
+      }
+      const logResult = await logger.send(client, { guild, channel, actor, diff, oldStatus: oldStatus || null, newStatus: newStatus || null, blocked: true, verification, reverted, revertError });
+      statusCache.set(String(channelId), reverted ? (oldStatus || null) : (newStatus ? String(newStatus) : null));
+      return { processed: false, reason: reverted ? 'non-clan reverted' : 'non-clan revert failed', channelId, diff, actor, reverted, revertError, logResult };
+    }
+
+    if (verification === 'unverified') {
+      const logResult = await logger.send(client, { guild, channel, actor, diff, oldStatus: oldStatus || null, newStatus: newStatus || null, blocked: true, verification, reverted: false, revertError: actor?.id ? 'DB clan lookup unavailable' : 'actor not verified via audit logs' });
+      statusCache.set(String(channelId), newStatus ? String(newStatus) : null);
+      return { processed: false, reason: 'unverified actor', channelId, diff, actor, logResult };
+    }
+
+    const logResult = await logger.send(client, { guild, channel, actor, diff, oldStatus: oldStatus || null, newStatus: newStatus || null });
     statusCache.set(String(channelId), newStatus ? String(newStatus) : null);
-    return { processed: true, channelId, diff, actor, logResult };
+    return { processed: true, channelId, diff, actor, dbUser, logResult };
   } catch (err) {
     console.error('[VCStatus] handleStatusChange failed:', err.message);
     return { processed: false, error: err.message };
@@ -67,6 +123,7 @@ async function handleStatusChange(client, packet) {
 
 module.exports = {
   handleStatusChange,
+  findClanMember,
   statusCache,
   dedupCache,
   getStatusCache: () => statusCache,

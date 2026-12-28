@@ -12,12 +12,18 @@ const str = (value, fallback = '') => {
 // SCHEDULE_MEET_CHANNEL_ID=111,222 (SCHEDULE_MEET_CHANNEL_IDS also accepted).
 const scheduleMeetChannelIds = str(
   process.env.SCHEDULE_MEET_CHANNEL_IDS || process.env.SCHEDULE_MEET_CHANNEL_ID,
-  '1443135153185493033',
+).split(',').map((s) => s.trim()).filter(Boolean);
+
+// Welcome channels: comma-separated list allowed so the bot can post the
+// welcome message in each server's own welcome channel, e.g.
+// WELCOME_CHANNEL_ID=111,222 (WELCOME_CHANNEL_IDS also accepted).
+const welcomeChannelIds = str(
+  process.env.WELCOME_CHANNEL_IDS || process.env.WELCOME_CHANNEL_ID,
 ).split(',').map((s) => s.trim()).filter(Boolean);
 
 // Meeting summary channel: scheduled-meeting reports AND voice-monitor daily
 // report both post here (owner decision — no separate REPORT_CHANNEL_ID).
-const meetingSummaryChannelId = str(process.env.MEETING_SUMMARY_CHANNEL_ID, '1442861248285773924');
+const meetingSummaryChannelId = str(process.env.MEETING_SUMMARY_CHANNEL_ID);
 
 const config = {
   token: str(process.env.BOT_TOKEN || process.env.DISCORD_TOKEN),
@@ -46,27 +52,30 @@ const config = {
     model: str(process.env.OPENROUTER_MODEL, 'openrouter/free'),
   },
 
-  generalChannelId: str(process.env.CHANNEL_ID, '1350324320496255102'),
+  generalChannelId: str(process.env.CHANNEL_ID),
   // Deploy/startup announcement channel (defaults to general channel).
-  startupChannelId: str(process.env.STARTUP_CHANNEL_ID || process.env.CHANNEL_ID, '1350324320496255102'),
+  startupChannelId: str(process.env.STARTUP_CHANNEL_ID || process.env.CHANNEL_ID),
   geminiChannelId: str(process.env.GEMINI_CHANNEL_ID),
-  welcomeChannelId: str(process.env.WELCOME_CHANNEL_ID, '1438532221697921106'),
+  welcomeChannelId: welcomeChannelIds[0] || '',
+  welcomeChannelIds,
   // First schedule channel (back-compat single value) + full list (multi-server).
-  scheduleMeetChannelId: scheduleMeetChannelIds[0] || '1443135153185493033',
-  scheduleMeetChannelIds: scheduleMeetChannelIds.length ? scheduleMeetChannelIds : ['1443135153185493033'],
+  scheduleMeetChannelId: scheduleMeetChannelIds[0] || '',
+  scheduleMeetChannelIds,
   meetingSummaryChannelId,
 
-  clanRoleId: str(process.env.CLAN_ROLE_ID, '1350325011826868305'),
+  clanRoleId: str(process.env.CLAN_ROLE_ID),
   roleName: str(process.env.ROLE_NAME, 'Basher'),
+  // Optional image/card attached to birthday wishes (fallback when user has no avatar_url).
+  birthdayCardUrl: str(process.env.BIRTHDAY_CARD_URL),
 
-  loungeVcId: str(process.env.LOUNGE_VOICE_CHANNEL_ID, '1350324320672546826'),
+  loungeVcId: str(process.env.LOUNGE_VOICE_CHANNEL_ID),
   meetingVoiceChannels: [
-    { id: str(process.env.LOUNGE_VOICE_CHANNEL_ID, '1350324320672546826'), name: 'Lounge' },
-    { id: str(process.env.AURA_VOICE_CHANNEL_ID, '1350324320672546827'), name: 'Aura-7f Space' },
-    { id: str(process.env.MEETING_ROOM1_CHANNEL_ID, '1350324320672546828'), name: 'Meeting Room 1' },
-    { id: str(process.env.MEETING_ROOM2_CHANNEL_ID, '1367146219633119354'), name: 'Meeting Room 2' },
-    { id: str(process.env.GUEST_VOICE_CHANNEL_ID, '1459945478488854641'), name: 'Guest' },
-  ],
+    { id: str(process.env.LOUNGE_VOICE_CHANNEL_ID), name: 'Lounge' },
+    { id: str(process.env.AURA_VOICE_CHANNEL_ID), name: 'Aura-7f Space' },
+    { id: str(process.env.MEETING_ROOM1_CHANNEL_ID), name: 'Meeting Room 1' },
+    { id: str(process.env.MEETING_ROOM2_CHANNEL_ID), name: 'Meeting Room 2' },
+    { id: str(process.env.GUEST_VOICE_CHANNEL_ID), name: 'Guest' },
+  ].filter((c) => c.id),
 
   // Progress reminder: single-pair env fallback. Primary source is the
   // progress_reminder_config DB table (set later by owner).
@@ -82,16 +91,16 @@ const config = {
   },
 
   voiceMonitor: {
-    mainServerId: str(process.env.MAIN_SERVER_ID, '1163002451746623528'),
-    clanServerId: str(process.env.VOICE_REPORT_SERVER_ID || process.env.CLAN_SERVER_ID, '1551622661254291578'),
+    mainServerId: str(process.env.MAIN_SERVER_ID),
+    clanServerId: str(process.env.VOICE_REPORT_SERVER_ID || process.env.CLAN_SERVER_ID),
     // Daily voice report posts to the meeting summary channel (by design).
     reportChannelId: meetingSummaryChannelId,
     clans: [
-      { key: 'AURA', name: 'AURA', emoji: '🟢', channelId: str(process.env.AURA_VC_ID, '1497644357870682324') },
-      { key: 'BELMONT', name: 'BELMONT', emoji: '🔵', channelId: str(process.env.BELMONT_VC_ID, '1497644587974394087') },
-      { key: 'LUMINA', name: 'LUMINA', emoji: '🟣', channelId: str(process.env.LUMINA_VC_ID, '1497644767813828648') },
-      { key: 'SHADASTRIA', name: 'SHADASTRIA', emoji: '🟠', channelId: str(process.env.SHADASTRIA_VC_ID, '1497644966824906923') },
-    ],
+      { key: 'AURA', name: 'AURA', emoji: '🟢', channelId: str(process.env.AURA_VC_ID) },
+      { key: 'BELMONT', name: 'BELMONT', emoji: '🔵', channelId: str(process.env.BELMONT_VC_ID) },
+      { key: 'LUMINA', name: 'LUMINA', emoji: '🟣', channelId: str(process.env.LUMINA_VC_ID) },
+      { key: 'SHADASTRIA', name: 'SHADASTRIA', emoji: '🟠', channelId: str(process.env.SHADASTRIA_VC_ID) },
+    ].filter((c) => c.channelId),
     reportCron: '0 23 * * *',
   },
 
@@ -100,12 +109,12 @@ const config = {
   vcStatusTracker: {
     enabled: process.env.VC_STATUS_TRACKER_ENABLED !== 'false',
     channelIds: [
-      str(process.env.VC_STATUS_TRACKER_CHANNEL_ID, '1497644357870682324'),
+      str(process.env.VC_STATUS_TRACKER_CHANNEL_ID),
       ...str(process.env.VC_STATUS_ADDITIONAL_MONITORED_CHANNELS)
         .split(',').map((s) => s.trim()).filter(Boolean),
-    ],
-    logServerId: str(process.env.VC_STATUS_LOG_SERVER_ID, '1551622661254291578'),
-    logChannelId: str(process.env.VC_STATUS_LOG_CHANNEL_ID, '1555597926510887012'),
+    ].filter(Boolean),
+    logServerId: str(process.env.VC_STATUS_LOG_SERVER_ID),
+    logChannelId: str(process.env.VC_STATUS_LOG_CHANNEL_ID),
     auditWindowSec: 15,
     dedupWindowMs: 5000,
   },

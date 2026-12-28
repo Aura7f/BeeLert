@@ -15,10 +15,16 @@ async function listBirthdays() {
   const c = db.getClient();
   if (!c) return [];
   // Primary source: birthday + discord_user_id columns on Auraa public.users.
-  const usersRes = await c.from('users')
-    .select('discord_user_id,display_name,birthday')
+  let usersRes = await c.from('users')
+    .select('discord_user_id,display_name,birthday,avatar_url,birthday_pic_url')
     .not('birthday', 'is', null)
     .not('discord_user_id', 'is', null);
+  if (usersRes.error && /birthday_pic_url/.test(usersRes.error.message || '')) {
+    usersRes = await c.from('users')
+      .select('discord_user_id,display_name,birthday,avatar_url')
+      .not('birthday', 'is', null)
+      .not('discord_user_id', 'is', null);
+  }
   if (!usersRes.error && usersRes.data && usersRes.data.length) {
     return usersRes.data
       .filter((r) => r.birthday && r.discord_user_id)
@@ -26,6 +32,8 @@ async function listBirthdays() {
         discord_user_id: r.discord_user_id,
         name: r.display_name || '',
         month_day: String(r.birthday).slice(5, 10), // YYYY-MM-DD -> MM-DD
+        avatar_url: r.avatar_url || '',
+        birthday_pic_url: r.birthday_pic_url || '',
       }))
       .sort((a, b) => a.month_day.localeCompare(b.month_day));
   }
@@ -41,8 +49,12 @@ async function listBirthdays() {
 async function festivalsToday() {
   const c = db.getClient();
   if (!c) return [];
-  const { data, error } = await c.from('festivals')
-    .select('id,name,festival_date,emoji,type,year').eq('festival_date', istDateString());
+  let { data, error } = await c.from('festivals')
+    .select('id,name,festival_date,emoji,type,year,pic_url').eq('festival_date', istDateString());
+  if (error && /pic_url/.test(error.message || '')) {
+    ({ data, error } = await c.from('festivals')
+      .select('id,name,festival_date,emoji,type,year').eq('festival_date', istDateString()));
+  }
   if (error) { console.warn('[Wishes] festivals query:', error.message); return []; }
   return data || [];
 }
@@ -61,7 +73,9 @@ async function runBirthdayWishes(client, channelOverride) {
   let posted = 0;
   for (const b of today) {
     const wish = `🎂 Happy Birthday ${b.name || ''}! Wishing you a great year ahead 🎉`;
-    await channel.send(`<@${b.discord_user_id}> ${wish}`).catch((e) => console.warn('[Wishes] birthday send:', e.message));
+    const payload = { content: `<@${b.discord_user_id}> ${wish}` };
+    if (b.birthday_pic_url) payload.files = [b.birthday_pic_url];
+    await channel.send(payload).catch((e) => console.warn('[Wishes] birthday send:', e.message));
     posted++;
   }
   if (posted) console.log(`[Wishes] Posted ${posted} birthday wish(es)`);
@@ -75,9 +89,9 @@ async function runFestivalWishes(client, channelOverride) {
   let posted = 0;
   for (const f of await festivalsToday()) {
     const emoji = f.emoji || '🎉';
-    await channel.send(
-      `<@&${config.clanRoleId}> ${emoji} Happy ${f.name}!\n\nWishing everyone a wonderful ${f.name} 🎉`,
-    ).catch((e) => console.warn('[Wishes] festival send:', e.message));
+    const payload = { content: `<@&${config.clanRoleId}> ${emoji} Happy ${f.name}!\n\nWishing everyone a wonderful ${f.name} 🎉` };
+    if (f.pic_url) payload.files = [f.pic_url];
+    await channel.send(payload).catch((e) => console.warn('[Wishes] festival send:', e.message));
     posted++;
   }
   if (posted) console.log(`[Wishes] Posted ${posted} festival wish(es)`);

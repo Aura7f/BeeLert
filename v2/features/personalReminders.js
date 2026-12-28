@@ -4,6 +4,11 @@
 // is not configured/reachable, reminders live in memory for this process
 // only and are lost on restart.
 const cron = require('node-cron');
+const {
+  ActionRowBuilder, ButtonBuilder, ButtonStyle,
+  ModalBuilder, TextInputBuilder, TextInputStyle,
+  StringSelectMenuBuilder, StringSelectMenuOptionBuilder,
+} = require('discord.js');
 const db = require('../db');
 const { istHHMM, istDateString } = require('../lib/time');
 const DEFAULT_MESSAGE =
@@ -14,6 +19,7 @@ const DEFAULT_MESSAGE =
 
 const reminders = new Map(); // userId -> {time:'HH:MM', customMessage, active}
 const setupStates = new Map(); // userId -> {step:'awaiting_time'|'awaiting_message', time?}
+const timeDrafts = new Map(); // userId -> {hour:'9', minute:'00', ampm:'PM'}
 let clientRef = null;
 const sentKeys = new Set();
 
@@ -137,94 +143,267 @@ async function sendDue() {
 }
 
 // ---------- DM handling ----------
-const ASK_TIME = 'What time works best for you?\n**Examples:** `8:00 PM`, `9 PM`, `21:00`, `8:30 PM`\n\n_(Type `cancel` anytime to stop)_';
+const PANEL_TEXT = 'Set your daily progress reminder (IST). Use the buttons below — each option opens a form.';
 
-async function confirmSet(message, userId, time, customMessage) {
+function statusText(userId) {
+  const r = reminders.get(userId);
+  if (!r) return '⏰ **Daily Reminder**\nStatus: not set.\n\nClick **Set / Edit** to create one.';
+  return (
+    `⏰ **Daily Reminder**\n` +
+    `• Time: **${display12hr(r.time)} IST** (${r.time})\n` +
+    `• Message: ${r.customMessage ? `"${r.customMessage}"` : '(default progress reminder)'}\n` +
+    `• Status: ${r.active ? '✅ Active' : '⏸️ Paused'}`
+  );
+}
+
+function panelRows(userId) {
+  const r = reminders.get(userId);
+  const has = Boolean(r);
+  const active = Boolean(r?.active);
+  return [
+    new ActionRowBuilder().addComponents(
+      new ButtonBuilder().setCustomId('pr:set').setLabel(has ? 'Set / Edit' : 'Set Reminder').setStyle(ButtonStyle.Primary).setEmoji('⏰'),
+      new ButtonBuilder().setCustomId('pr:message').setLabel('Set Message').setStyle(ButtonStyle.Secondary).setEmoji('📝').setDisabled(!has),
+      new ButtonBuilder().setCustomId('pr:toggle').setLabel(active ? 'Pause' : 'Resume').setStyle(active ? ButtonStyle.Secondary : ButtonStyle.Success).setEmoji(active ? '⏸️' : '▶️').setDisabled(!has),
+    ),
+    new ActionRowBuilder().addComponents(
+      new ButtonBuilder().setCustomId('pr:test').setLabel('Test DM').setStyle(ButtonStyle.Secondary).setEmoji('📨').setDisabled(!has),
+      new ButtonBuilder().setCustomId('pr:status').setLabel('Status').setStyle(ButtonStyle.Secondary).setEmoji('ℹ️'),
+      new ButtonBuilder().setCustomId('pr:stop').setLabel('Stop').setStyle(ButtonStyle.Danger).setEmoji('🗑️').setDisabled(!has),
+    ),
+  ];
+}
+
+function panelPayload(userId, extra = '') {
+  const body = `${statusText(userId)}\n\n${PANEL_TEXT}${extra ? `\n\n${extra}` : ''}`;
+  return { content: body, components: panelRows(userId) };
+}
+
+async function confirmSet(userId, time, customMessage) {
   const existing = reminders.get(userId) || {};
   reminders.set(userId, { userId, time, customMessage: customMessage ?? existing.customMessage ?? null, active: true });
   await save(userId);
-  const display = display12hr(time);
-  await message.reply(
-    `✅ Done! I've set your daily reminder for **${display} IST**.\n\n` +
-    (customMessage ? `📝 Custom message: "${customMessage}"\n\n` : `I'll DM you every day to post your progress! `) +
-    `Use \`!status\` to check or \`!stop\` to cancel.`,
+}
+
+function toDraft(hhmm) {
+  const [h, m] = (hhmm || '21:00').split(':').map(Number);
+  const ampm = h >= 12 ? 'PM' : 'AM';
+  const hour = h === 0 ? 12 : h > 12 ? h - 12 : h;
+  const minute = String(m).padStart(2, '0');
+  // snap to nearest 5
+  const snapped = String(Math.round(Number(minute) / 5) * 5 % 60).padStart(2, '0');
+  return { hour: String(hour), minute: snapped, ampm };
+}
+
+function draftToHHMM(d) {
+  let h = Number(d.hour);
+  const m = Number(d.minute);
+  if (d.ampm === 'PM' && h !== 12) h += 12;
+  if (d.ampm === 'AM' && h === 12) h = 0;
+  return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}`;
+}
+
+function getDraft(userId) {
+  if (!timeDrafts.has(userId)) {
+    const r = reminders.get(userId);
+    timeDrafts.set(userId, toDraft(r?.time || '21:00'));
+  }
+  return timeDrafts.get(userId);
+}
+
+function timePickerPayload(userId, note = '') {
+  const d = getDraft(userId);
+  const hours = Array.from({ length: 12 }, (_, i) => String(i + 1));
+  const minutes = Array.from({ length: 12 }, (_, i) => String(i * 5).padStart(2, '0'));
+  const hourRow = new ActionRowBuilder().addComponents(
+    new StringSelectMenuBuilder().setCustomId('pr:hour').setPlaceholder('Hour').addOptions(
+      hours.map((h) => new StringSelectMenuOptionBuilder().setLabel(h).setValue(h).setDefault(d.hour === h)),
+    ),
   );
+  const minuteRow = new ActionRowBuilder().addComponents(
+    new StringSelectMenuBuilder().setCustomId('pr:minute').setPlaceholder('Minute').addOptions(
+      minutes.map((m) => new StringSelectMenuOptionBuilder().setLabel(`:${m}`).setValue(m).setDefault(d.minute === m)),
+    ),
+  );
+  const ampmRow = new ActionRowBuilder().addComponents(
+    new StringSelectMenuBuilder().setCustomId('pr:ampm').setPlaceholder('AM / PM').addOptions(
+      ['AM', 'PM'].map((p) => new StringSelectMenuOptionBuilder().setLabel(p).setValue(p).setDefault(d.ampm === p)),
+    ),
+  );
+  const actionRow = new ActionRowBuilder().addComponents(
+    new ButtonBuilder().setCustomId('pr:saveTime').setLabel('Save Time').setStyle(ButtonStyle.Success).setEmoji('✅'),
+    new ButtonBuilder().setCustomId('pr:cancelTime').setLabel('Cancel').setStyle(ButtonStyle.Secondary),
+  );
+  const hhmm = draftToHHMM(d);
+  const content = `⏰ **Select reminder time (IST)**\nSelected: **${display12hr(hhmm)} IST** (${hhmm})\n\nPick hour, minute, and AM/PM, then click **Save Time**.${note ? `\n\n${note}` : ''}`;
+  return { content, components: [hourRow, minuteRow, ampmRow, actionRow] };
+}
+
+function buildMessageModal(userId) {
+  const r = reminders.get(userId);
+  const modal = new ModalBuilder().setCustomId('pr:modal:message').setTitle('Set Reminder Message');
+  const msgInput = new TextInputBuilder()
+    .setCustomId('message')
+    .setLabel('Custom message (leave empty for default)')
+    .setStyle(TextInputStyle.Paragraph)
+    .setPlaceholder('Time to post your daily progress!')
+    .setRequired(false)
+    .setMaxLength(500);
+  if (r?.customMessage) msgInput.setValue(r.customMessage);
+  modal.addComponents(new ActionRowBuilder().addComponents(msgInput));
+  return modal;
+}
+
+function buildStopModal() {
+  const modal = new ModalBuilder().setCustomId('pr:modal:stop').setTitle('Stop Daily Reminder');
+  const input = new TextInputBuilder()
+    .setCustomId('confirm')
+    .setLabel('Type STOP to confirm')
+    .setStyle(TextInputStyle.Short)
+    .setPlaceholder('STOP')
+    .setRequired(true)
+    .setMaxLength(10);
+  modal.addComponents(new ActionRowBuilder().addComponents(input));
+  return modal;
+}
+
+async function handleInteraction(interaction) {
+  const id = interaction.customId || '';
+  if (!id.startsWith('pr:')) return false;
+  const userId = interaction.user.id;
+
+  if (interaction.isStringSelectMenu()) {
+    const d = getDraft(userId);
+    if (id === 'pr:hour') { d.hour = interaction.values[0]; await interaction.update(timePickerPayload(userId)); return true; }
+    if (id === 'pr:minute') { d.minute = interaction.values[0]; await interaction.update(timePickerPayload(userId)); return true; }
+    if (id === 'pr:ampm') { d.ampm = interaction.values[0]; await interaction.update(timePickerPayload(userId)); return true; }
+    return false;
+  }
+
+  if (interaction.isButton()) {
+    if (id === 'pr:set') {
+      timeDrafts.delete(userId);
+      await interaction.reply({ ...timePickerPayload(userId), ephemeral: true });
+      return true;
+    }
+    if (id === 'pr:saveTime') {
+      const d = getDraft(userId);
+      const time = draftToHHMM(d);
+      await confirmSet(userId, time, null);
+      timeDrafts.delete(userId);
+      await interaction.update({ content: `✅ Reminder saved for **${display12hr(time)} IST** (${time}).\n\nUse \`!reminder\` to manage it.`, components: [] });
+      return true;
+    }
+    if (id === 'pr:cancelTime') {
+      timeDrafts.delete(userId);
+      await interaction.update({ content: 'Cancelled.', components: [] });
+      return true;
+    }
+    if (id === 'pr:message') {
+      if (!reminders.has(userId)) { await interaction.reply({ content: 'No reminder set yet. Click **Set Reminder** first.', ephemeral: true }); return true; }
+      await interaction.showModal(buildMessageModal(userId)); return true;
+    }
+    if (id === 'pr:toggle') {
+      const r = reminders.get(userId);
+      if (!r) { await interaction.reply({ content: 'No reminder to pause/resume. Set one first.', ephemeral: true }); return true; }
+      r.active = !r.active;
+      await save(userId);
+      await interaction.update(panelPayload(userId, r.active ? '▶️ Reminder resumed.' : '⏸️ Reminder paused.'));
+      return true;
+    }
+    if (id === 'pr:test') {
+      const r = reminders.get(userId);
+      if (!r) { await interaction.reply({ content: 'No reminder set yet.', ephemeral: true }); return true; }
+      try {
+        await interaction.user.send(r.customMessage || DEFAULT_MESSAGE);
+        await interaction.reply({ content: '📨 Test DM sent.', ephemeral: true });
+      } catch (err) {
+        await interaction.reply({ content: `Could not DM you: ${err.message}. Check your DM privacy settings.`, ephemeral: true });
+      }
+      return true;
+    }
+    if (id === 'pr:status') {
+      await interaction.update(panelPayload(userId));
+      return true;
+    }
+    if (id === 'pr:stop') {
+      if (!reminders.has(userId)) { await interaction.reply({ content: 'No reminder to stop.', ephemeral: true }); return true; }
+      await interaction.showModal(buildStopModal());
+      return true;
+    }
+    return false;
+  }
+
+  if (interaction.isModalSubmit()) {
+    if (id === 'pr:modal:message') {
+      const r = reminders.get(userId);
+      if (!r) { await interaction.reply({ content: 'No reminder set yet. Use **Set Reminder** first.', ephemeral: true }); return true; }
+      const msgRaw = (interaction.fields.getTextInputValue('message') || '').trim();
+      r.customMessage = msgRaw || null;
+      await save(userId);
+      await interaction.reply({ content: msgRaw ? `✅ Custom message saved.\n\n📝 ${msgRaw}` : '✅ Custom message cleared (default will be used).', ephemeral: true });
+      return true;
+    }
+    if (id === 'pr:modal:stop') {
+      const confirm = (interaction.fields.getTextInputValue('confirm') || '').trim().toUpperCase();
+      if (confirm !== 'STOP') {
+        await interaction.reply({ content: 'Cancelled — type STOP exactly to remove the reminder.', ephemeral: true });
+        return true;
+      }
+      await remove(userId);
+      await interaction.reply({ content: '🗑️ Daily reminder removed. Use `!reminder` to create a new one.', ephemeral: true });
+      return true;
+    }
+    return false;
+  }
+
+  return false;
 }
 
 async function handleDM(message) {
   const userId = message.author.id;
   const content = (message.content || '').trim();
   const lower = content.toLowerCase();
-  const state = setupStates.get(userId);
 
-  if (state) {
-    if (lower === 'cancel' || lower === 'stop' || lower === 'exit') {
-      setupStates.delete(userId);
-      await message.reply('Reminder setup cancelled. Type `!reminder` anytime to set one up.');
-      return true;
-    }
-    if (state.step === 'awaiting_time') {
-      const time = parseTimeText(content);
-      if (!time) { await message.reply(`Hmm, I couldn't parse that time.\n${ASK_TIME}`); return true; }
-      setupStates.set(userId, { step: 'awaiting_message', time });
-      await message.reply('✅ Reminder time set to **' + display12hr(time) + ' IST**.\n\nWant a custom message? Type it now, or `skip` for the default progress reminder.\n_(Type `cancel` to stop)_');
-      return true;
-    }
-    if (state.step === 'awaiting_message') {
-      setupStates.delete(userId);
-      const custom = lower === 'skip' ? null : content;
-      await confirmSet(message, userId, state.time, custom);
-      return true;
-    }
-  }
-
-  if (lower === '!reminder') {
-    setupStates.set(userId, { step: 'awaiting_time' });
-    await message.reply(`Hi! I can remind you to post your daily progress. 📝\n\n${ASK_TIME}`);
+  // Legacy in-progress text setup (kept safe): cancel it and show panel.
+  if (setupStates.has(userId) && (lower === 'cancel' || lower === 'stop' || lower === 'exit')) {
+    setupStates.delete(userId);
+    await message.reply('Reminder setup cancelled.');
     return true;
   }
-  if (lower === '!status') {
-    const r = reminders.get(userId);
-    await message.reply(r
-      ? `⏰ Your reminder: **${display12hr(r.time)} IST** every day\n📝 Message: ${r.customMessage ? `"${r.customMessage}"` : '(default progress reminder)'}\n${r.active ? '✅ Active' : '⏸️ Paused'} — \`!pause\`/\`!resume\`, \`!change time\`, \`!change message\`, \`!stop\``
-      : 'You have no reminder set yet. Type `!reminder` or say `remind me at 9 PM`.');
+  if (setupStates.has(userId)) { setupStates.delete(userId); }
+
+  if (lower === '!reminder' || lower === '!status' || lower === '!remind') {
+    await message.reply(panelPayload(userId));
     return true;
   }
   if (lower === '!pause' || lower === '!resume') {
     const r = reminders.get(userId);
-    if (!r) { await message.reply('No reminder to ' + lower.slice(1) + '. Type `!reminder` to create one.'); return true; }
+    if (!r) { await message.reply(panelPayload(userId, 'No reminder set yet.')); return true; }
     r.active = lower === '!resume';
     await save(userId);
-    await message.reply(r.active ? '▶️ Reminder resumed.' : '⏸️ Reminder paused. Type `!resume` to re-enable.');
+    await message.reply(panelPayload(userId, r.active ? '▶️ Reminder resumed.' : '⏸️ Reminder paused.'));
     return true;
   }
-  if (lower === '!change time') {
-    setupStates.set(userId, { step: 'awaiting_time' });
-    await message.reply(`Sure! ${ASK_TIME}`);
-    return true;
-  }
-  if (lower === '!change message') {
-    const r = reminders.get(userId);
-    if (!r) { await message.reply('No reminder yet. Type `!reminder` first.'); return true; }
-    setupStates.set(userId, { step: 'awaiting_message', time: r.time });
-    await message.reply('Type your new custom message, or `skip` for the default.');
+  if (lower === '!change time' || lower === '!change message') {
+    await message.reply(panelPayload(userId, 'Use the buttons below to update your reminder.'));
     return true;
   }
   if (lower === '!stop') {
-    if (!reminders.has(userId)) { await message.reply('You have no reminder to remove.'); return true; }
+    if (!reminders.has(userId)) { await message.reply(panelPayload(userId, 'No reminder to remove.')); return true; }
     await remove(userId);
-    await message.reply('🗑️ Daily reminder removed. Type `!reminder` to set a new one.');
+    await message.reply(panelPayload(userId, '🗑️ Daily reminder removed.'));
     return true;
   }
 
-  // Natural-language request (only when not mid-setup)
+  // Natural-language quick set (no multi-step): "remind me at 9 pm"
   const parsed = parseReminderRequest(content);
   if (parsed.isReminderRequest) {
     if (parsed.time) {
-      await confirmSet(message, userId, parsed.time, parsed.customMessage);
+      await confirmSet(userId, parsed.time, parsed.customMessage);
+      await message.reply(panelPayload(userId, `✅ Saved for **${display12hr(parsed.time)} IST**.`));
     } else {
-      setupStates.set(userId, { step: 'awaiting_time' });
-      await message.reply(`Sure! I'd love to set up a daily reminder for you. 📝\n\n${ASK_TIME}`);
+      await message.reply(panelPayload(userId, 'Tell me a time, e.g. `remind me at 9 PM`, or click **Set / Edit**.'));
     }
     return true;
   }
@@ -239,7 +418,7 @@ async function init(client) {
 }
 
 module.exports = {
-  init, handleDM, load,
+  init, handleDM, handleInteraction, load,
   getReminder: (userId) => reminders.get(userId) || null,
   _test: { parseTimeText, parseReminderRequest, reminders },
 };

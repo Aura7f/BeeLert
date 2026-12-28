@@ -4,9 +4,10 @@
 const {
   EmbedBuilder, ActionRowBuilder, ButtonBuilder, ButtonStyle, ModalBuilder, TextInputBuilder,
   TextInputStyle, MessageFlags, GuildScheduledEventEntityType, GuildScheduledEventPrivacyLevel,
-  GuildScheduledEventStatus,
+  GuildScheduledEventStatus, StringSelectMenuBuilder, StringSelectMenuOptionBuilder,
 } = require('discord.js');
 const config = require('../config');
+const db = require('../db');
 const { istParts, istDateString, addDays } = require('../lib/time');
 const BOT_TAG = 'BeeLert meeting', IST_OFFSET_MS = 5.5 * 60 * 60 * 1000; // UTC = IST wall - 5:30
 const WIZARD_TIMEOUT = 2 * 60 * 1000, MIN_LOUNGE_MS = 10 * 60 * 1000, PRE_START_TRACK_MS = 15 * 60 * 1000;
@@ -62,6 +63,106 @@ const meetings = new Map(); // id -> meeting record (see registerMeeting)
 const wizards = new Map(); // userId -> wizard session
 let lounge = null; // {startedAt, channelName, participants:Map} | null
 const log = (...a) => console.log('[Meetings]', ...a), logErr = (...a) => console.error('[Meetings]', ...a);
+
+function getDb() { try { return db.isConfigured() ? db.getClient() : null; } catch { return null; } }
+const toIso = (ms) => (ms ? new Date(ms).toISOString() : null);
+function toSeconds(ms) { if (ms == null) return null; return Math.max(0, Math.floor(ms / 1000)); }
+
+async function dbUpsertMeeting(m) {
+  const c = getDb(); if (!c) return null;
+  const row = {
+    title: m.title,
+    guild_id: m.guildId || null,
+    voice_channel_id: m.channelId,
+    voice_channel_name: m.channelName || '',
+    creator_discord_user_id: m.creatorId || null,
+    discord_event_id: m.discordEventId || null,
+    confirmation_message_id: m.confirmationMessageId || null,
+    confirmation_channel_id: m.confirmationChannelId || null,
+    schedule_channel_id: m.scheduleChannelId || null,
+    scheduled_start_at: toIso(m.startAt),
+    scheduled_end_at: toIso(m.endAt),
+    started_at: toIso(m.startedAt),
+    ended_at: toIso(m.endedAt),
+    cancelled_at: toIso(m.cancelledAt),
+    status: m.status || (m.endedHandled ? 'completed' : (m.started ? 'active' : 'scheduled')),
+  };
+  try {
+    if (m.dbId) {
+      const { error } = await c.from('meetings').update(row).eq('id', m.dbId);
+      if (error) throw error;
+      return m.dbId;
+    }
+    if (m.discordEventId) {
+      const { data, error } = await c.from('meetings').upsert(row, { onConflict: 'discord_event_id' }).select('id').single();
+      if (error) throw error;
+      m.dbId = data?.id || m.dbId || null;
+      return m.dbId;
+    }
+    const { data, error } = await c.from('meetings').insert(row).select('id').single();
+    if (error) throw error;
+    m.dbId = data?.id || null;
+    return m.dbId;
+  } catch (e) { logErr('DB upsert meeting failed:', e.message); return null; }
+}
+
+async function dbUpdateMeeting(m, patch) {
+  const c = getDb(); if (!c || !m?.dbId) return;
+  try { const { error } = await c.from('meetings').update(patch).eq('id', m.dbId); if (error) throw error; }
+  catch (e) { logErr('DB update meeting failed:', e.message); }
+}
+
+async function dbEnsureMeeting(m) {
+  if (m.dbId) return m.dbId;
+  return dbUpsertMeeting(m);
+}
+
+async function dbCloseOpenSessions(m, now) {
+  const c = getDb(); if (!c || !m?.dbId) return;
+  try {
+    const { data, error } = await c.from('meeting_attendance_sessions')
+      .select('id,joined_at').eq('meeting_id', m.dbId).is('left_at', null);
+    if (error) throw error;
+    for (const row of (data || [])) {
+      const leftAt = toIso(now);
+      const joinedMs = row.joined_at ? new Date(row.joined_at).getTime() : now;
+      const dur = toSeconds(now - joinedMs);
+      const { error: uErr } = await c.from('meeting_attendance_sessions').update({ left_at: leftAt, duration_seconds: dur }).eq('id', row.id);
+      if (uErr) throw uErr;
+    }
+  } catch (e) { logErr('DB close open sessions failed:', e.message); }
+}
+
+async function dbRecordJoin(m, userId, name, now) {
+  await dbEnsureMeeting(m);
+  const c = getDb(); if (!c || !m?.dbId) return;
+  try {
+    const { data, error } = await c.from('meeting_attendance_sessions')
+      .select('id').eq('meeting_id', m.dbId).eq('discord_user_id', String(userId)).is('left_at', null).limit(1);
+    if (error) throw error;
+    if (data && data.length) return;
+    const { error: insErr } = await c.from('meeting_attendance_sessions').insert({
+      meeting_id: m.dbId, discord_user_id: String(userId), username: String(name || ''), display_name: String(name || ''),
+      joined_at: toIso(now),
+    });
+    if (insErr) throw insErr;
+  } catch (e) { logErr('DB record join failed:', e.message); }
+}
+
+async function dbRecordLeave(m, userId, now) {
+  const c = getDb(); if (!c || !m?.dbId) return;
+  try {
+    const { data, error } = await c.from('meeting_attendance_sessions')
+      .select('id,joined_at').eq('meeting_id', m.dbId).eq('discord_user_id', String(userId)).is('left_at', null)
+      .order('joined_at', { ascending: false }).limit(1);
+    if (error) throw error;
+    const row = (data || [])[0];
+    if (!row) return;
+    const joinedMs = row.joined_at ? new Date(row.joined_at).getTime() : now;
+    const { error: uErr } = await c.from('meeting_attendance_sessions').update({ left_at: toIso(now), duration_seconds: toSeconds(now - joinedMs) }).eq('id', row.id);
+    if (uErr) throw uErr;
+  } catch (e) { logErr('DB record leave failed:', e.message); }
+}
 const unref = (t) => { if (t?.unref) t.unref(); return t; };
 async function fetchChannel(id) {
   if (!id || !client) return null;
@@ -147,6 +248,83 @@ function resolveVoiceChannel(input, channels) {
     || list.find((c) => norm(c.name).includes(want) || want.includes(norm(c.name))) || null) : null;
 }
 const fmtTime = (ms) => new Intl.DateTimeFormat('en-IN', { timeZone: 'Asia/Kolkata', hour: '2-digit', minute: '2-digit', hour12: true }).format(new Date(ms));
+
+function toDraftTime(t) {
+  const base = t || { hour: 20, minute: 0 };
+  const h24 = Number(base.hour);
+  const ampm = h24 >= 12 ? 'PM' : 'AM';
+  const hour = h24 === 0 ? 12 : h24 > 12 ? h24 - 12 : h24;
+  const minute = String(Math.round(Number(base.minute) / 5) * 5 % 60).padStart(2, '0');
+  return { hour: String(hour), minute, ampm };
+}
+function draftToTime(d) {
+  let h = Number(d.hour);
+  const minute = Number(d.minute);
+  if (d.ampm === 'PM' && h !== 12) h += 12;
+  if (d.ampm === 'AM' && h === 12) h = 0;
+  return { hour: h, minute };
+}
+function getTimeDraft(session, which) {
+  const key = which === 'end' ? 'endDraft' : 'startDraft';
+  if (!session[key]) {
+    const seed = which === 'end' ? (session.end || { hour: 22, minute: 0 }) : (session.start || { hour: 20, minute: 0 });
+    session[key] = toDraftTime(seed);
+  }
+  return session[key];
+}
+function timePickerComponents(session, which) {
+  const d = getTimeDraft(session, which);
+  const hours = Array.from({ length: 12 }, (_, i) => String(i + 1));
+  const minutes = Array.from({ length: 12 }, (_, i) => String(i * 5).padStart(2, '0'));
+  const prefix = which === 'end' ? 'mwe' : 'mws';
+  const hourRow = new ActionRowBuilder().addComponents(
+    new StringSelectMenuBuilder().setCustomId(`mw:${prefix}:hour`).setPlaceholder('Hour').addOptions(
+      hours.map((h) => new StringSelectMenuOptionBuilder().setLabel(h).setValue(h).setDefault(d.hour === h)),
+    ),
+  );
+  const minuteRow = new ActionRowBuilder().addComponents(
+    new StringSelectMenuBuilder().setCustomId(`mw:${prefix}:minute`).setPlaceholder('Minute').addOptions(
+      minutes.map((m) => new StringSelectMenuOptionBuilder().setLabel(`:${m}`).setValue(m).setDefault(d.minute === m)),
+    ),
+  );
+  const ampmRow = new ActionRowBuilder().addComponents(
+    new StringSelectMenuBuilder().setCustomId(`mw:${prefix}:ampm`).setPlaceholder('AM / PM').addOptions(
+      ['AM', 'PM'].map((p) => new StringSelectMenuOptionBuilder().setLabel(p).setValue(p).setDefault(d.ampm === p)),
+    ),
+  );
+  const actionRow = new ActionRowBuilder().addComponents(
+    new ButtonBuilder().setCustomId(`mw:${prefix}:save`).setLabel('Save Time').setStyle(ButtonStyle.Success).setEmoji('✅'),
+    new ButtonBuilder().setCustomId(`mw:${prefix}:cancel`).setLabel('Cancel').setStyle(ButtonStyle.Secondary),
+  );
+  return [hourRow, minuteRow, ampmRow, actionRow];
+}
+function timePickerText(session, which) {
+  const d = getTimeDraft(session, which);
+  const t = draftToTime(d);
+  const label = which === 'end' ? 'END' : 'START';
+  const ft = (x) => `${x.hour % 12 || 12}:${String(x.minute).padStart(2, '0')} ${x.hour >= 12 ? 'PM' : 'AM'}`;
+  const date = session.date ? `${session.date.day}/${session.date.month}/${session.date.year}` : '';
+  const extra = which === 'end' && session.start ? `\nStart: **${ft(session.start)} IST**` : '';
+  return `📅 **Meeting Scheduler** - Step ${which === 'end' ? 4 : 3}/5\n\nTopic: **${session.title}**\nDate: **${date}**${extra}\n\n⏰ Select **${label} time (IST)**: **${ft(t)}**\n\nPick hour, minute, AM/PM then click **Save Time**. (You can also type like \`8:30 PM\`)`;
+}
+
+function channelPickerPayload(session) {
+  const ft = (t) => (t ? `${t.hour % 12 || 12}:${String(t.minute).padStart(2, '0')} ${t.hour >= 12 ? 'PM' : 'AM'}` : '');
+  const d = session.date ? `${session.date.day}/${session.date.month}/${session.date.year}` : '';
+  const vcs = (session.vcList || VOICE_CHANNELS).slice(0, 25);
+  const options = vcs.map((c, i) => new StringSelectMenuOptionBuilder().setLabel(String(c.name).slice(0, 100)).setValue(String(c.id)).setDescription(`Option ${i + 1}`.slice(0, 100)));
+  const rows = [];
+  if (options.length) {
+    rows.push(new ActionRowBuilder().addComponents(
+      new StringSelectMenuBuilder().setCustomId('mw:ch:pick').setPlaceholder('Select a voice channel').addOptions(options),
+    ));
+  }
+  rows.push(new ActionRowBuilder().addComponents(
+    new ButtonBuilder().setCustomId('mw:ch:cancel').setLabel('Cancel').setStyle(ButtonStyle.Secondary),
+  ));
+  const content = `📅 **Meeting Scheduler** - Step 5/5\n\nTopic: **${session.title}**\nDate: **${d}**\nTime: **${ft(session.start)} - ${ft(session.end)} IST**\n\n📍 **Select a voice channel:**${options.length ? '' : '\nNo voice channels configured.'}\n\n(You can also type the number or channel name.)`;
+  return { content, components: rows };
+}
 const fmtDateTime = (ms) => new Intl.DateTimeFormat('en-IN', { timeZone: 'Asia/Kolkata', day: '2-digit', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit', hour12: true }).format(new Date(ms));
 const durStr = (ms) => { const mins = Math.floor(Math.max(0, ms) / 60000), h = Math.floor(mins / 60); return h ? `${h}h ${mins % 60}m` : `${mins}m`; };
 const hmStr = (ms) => `${Math.floor(ms / 60000)}m ${Math.floor((ms % 60000) / 1000)}s`;
@@ -182,7 +360,10 @@ function registerMeeting(o) {
     xNotified: false, discordEventId: o.discordEventId || null,
     confirmationMessageId: o.confirmationMessageId || null,
     confirmationChannelId: o.confirmationChannelId || null,
+    scheduleChannelId: o.scheduleChannelId || null,
     guildId: o.guildId || null, attendees: new Map(),
+    dbId: o.dbId || null, status: o.status || 'scheduled',
+    startedAt: o.startedAt || null, endedAt: o.endedAt || null, cancelledAt: o.cancelledAt || null,
   };
   meetings.set(m.id, m);
   return m;
@@ -204,11 +385,17 @@ const confirmationText = (m, heading = '✅ **Meeting Scheduled**') =>
   `🕐 ${fmtTime(m.startAt)} - ${fmtTime(m.endAt)} IST (${durStr(m.endAt - m.startAt)})\n` +
   `📝 **${m.title}**\n📍 ${m.channelName} (<#${m.channelId}>)\n\n⏰ Attendance tracking will start automatically at meeting time.`;
 async function scheduleMeeting({ guild, title, vc, startAt, endAt, creatorId, scheduleChannel }) {
-  const base = { title, channelId: vc.id, channelName: vc.name, startAt, endAt, creatorId, guildId: guild?.id || null };
-  const m = registerMeeting({ ...base, discordEventId: guild ? await createDiscordEvent(guild, base) : null });
   const confCh = scheduleChannel || config.scheduleMeetChannelId;
+  const confChId = confCh?.id || confCh || null;
+  const base = { title, channelId: vc.id, channelName: vc.name, startAt, endAt, creatorId, guildId: guild?.id || null, scheduleChannelId: confChId };
+  const m = registerMeeting({ ...base, discordEventId: guild ? await createDiscordEvent(guild, base) : null });
+  await dbUpsertMeeting(m);
   const confMsg = await sendText(confCh, confirmationText(m));
-  if (confMsg?.id) { m.confirmationMessageId = confMsg.id; m.confirmationChannelId = confCh?.id || confCh || null; }
+  if (confMsg?.id) {
+    m.confirmationMessageId = confMsg.id;
+    m.confirmationChannelId = confChId;
+    await dbUpdateMeeting(m, { confirmation_message_id: confMsg.id, confirmation_channel_id: confChId });
+  }
   await sendText(config.meetingSummaryChannelId, confirmationText(m, '📋 **Meeting Details**'));
   log(`scheduled "${title}" in ${vc.name} at ${fmtDateTime(startAt)} (event=${m.discordEventId || 'local-only'})`);
   return m;
@@ -250,6 +437,10 @@ async function cleanupMeeting(m) { // complete + delete Discord event, delete co
   await deleteConfirmationMessage(m);
 }
 async function deleteMeetingAndEvent(m) { // user-cancelled: delete event, remove (cron then ignores it)
+  m.status = 'cancelled'; m.cancelledAt = Date.now();
+  await dbEnsureMeeting(m);
+  await dbCloseOpenSessions(m, Date.now());
+  await dbUpdateMeeting(m, { status: 'cancelled', cancelled_at: toIso(m.cancelledAt) });
   if (m.discordEventId) {
     try { const ev = await meetingGuildEvent(m); if (ev?.delete) await ev.delete(); }
     catch (e) { logErr('cancel: delete event failed:', e.message); }
@@ -290,10 +481,19 @@ async function tick() {
       try {
         if (!m.started && now >= m.startAt) {
           m.started = true;
+          m.status = 'active';
+          m.startedAt = m.startedAt || now;
+          await dbEnsureMeeting(m);
+          await dbUpdateMeeting(m, { status: 'active', started_at: toIso(m.startedAt) });
           try { const ev = await meetingGuildEvent(m); await trySetEventStatus(ev, Active); }
           catch (e) { logErr('set ACTIVE failed:', e.message); }
           const ch = await fetchChannel(m.channelId);
-          if (ch) for (const u of humanMembers(ch)) openSession(m.attendees, u.id, u.name, now);
+          if (ch) {
+            for (const u of humanMembers(ch)) {
+              openSession(m.attendees, u.id, u.name, now);
+              await dbRecordJoin(m, u.id, u.name, now);
+            }
+          }
           const ping = config.clanRoleId ? `\n\n<@&${config.clanRoleId}> The meeting is live, please join now!` : '';
           await sendText(config.generalChannelId, `🎬 **Meeting Started**\n\n📝 ${m.title}\n🎙️ <#${m.channelId}>${ping}`);
           log(`started "${m.title}"`);
@@ -302,8 +502,17 @@ async function tick() {
           await sendText(config.meetingSummaryChannelId, attendanceText(m, false));
           m.endedHandled = true;
           const count = await channelHumanCount(m.channelId);
-          if (count === 0) { await cleanupMeeting(m); continue; }
+          if (count === 0) {
+            m.status = 'completed'; m.endedAt = now;
+            await dbEnsureMeeting(m);
+            await dbCloseOpenSessions(m, now);
+            await dbUpdateMeeting(m, { status: 'completed', ended_at: toIso(now) });
+            await cleanupMeeting(m);
+            continue;
+          }
           m.extended = true; // >0 now, or unknown (null): extended branch resolves next tick
+          m.status = 'extended';
+          await dbUpdateMeeting(m, { status: 'extended' });
           if (count > 0) { await postExtendedNotice(m, count); m.xNotified = true; }
           continue;
         }
@@ -313,6 +522,10 @@ async function tick() {
           if (count > 0 && !m.xNotified) { await postExtendedNotice(m, count); m.xNotified = true; }
           else if (count === 0) {
             await sendText(config.meetingSummaryChannelId, attendanceText(m, true));
+            m.status = 'completed'; m.endedAt = now;
+            await dbEnsureMeeting(m);
+            await dbCloseOpenSessions(m, now);
+            await dbUpdateMeeting(m, { status: 'completed', ended_at: toIso(now) });
             await cleanupMeeting(m);
             log(`extended meeting finished "${m.title}"`);
           }
@@ -396,10 +609,12 @@ async function recoverGuildEvents(guild) {
         title: ev.name || 'Untitled meeting', channelId: ev.channelId,
         channelName: ch?.name || vc?.name || 'Unknown', startAt, endAt,
         creatorId: creator ? creator[1] : null, guildId: guild.id, discordEventId: ev.id,
-        started: startAt <= now && endAt > now,
+        started: startAt <= now && endAt > now, status: (startAt <= now && endAt > now) ? 'active' : 'scheduled',
+        startedAt: (startAt <= now && endAt > now) ? now : null,
       });
+      await dbUpsertMeeting(m);
       if (m.started) {
-        for (const u of humanMembers(ch)) openSession(m.attendees, u.id, u.name, now);
+        for (const u of humanMembers(ch)) { openSession(m.attendees, u.id, u.name, now); await dbRecordJoin(m, u.id, u.name, now); }
         try { await trySetEventStatus(ev, Active); } catch (e) { logErr('recover set ACTIVE failed:', e.message); }
       }
       log(`recovered "${m.title}" (${m.started ? 'active' : 'scheduled'})`);
@@ -450,12 +665,21 @@ async function wizardPrompt(session, channel) {
   const ft = (t) => (t ? `${t.hour % 12 || 12}:${String(t.minute).padStart(2, '0')} ${t.hour >= 12 ? 'PM' : 'AM'}` : '');
   const d = session.date ? `${session.date.day}/${session.date.month}/${session.date.year}` : null;
   const head = (n) => `📅 **Meeting Scheduler** - Step ${n}/5\n\n`;
+  if (session.step === 'start_time' || session.step === 'end_time') {
+    const which = session.step === 'start_time' ? 'start' : 'end';
+    const msg = await sendText(channel, { content: timePickerText(session, which), components: timePickerComponents(session, which) });
+    if (msg) session.messages.push(msg);
+    return msg;
+  }
+  if (session.step === 'channel') {
+    const payload = channelPickerPayload(session);
+    const msg = await sendText(channel, payload);
+    if (msg) session.messages.push(msg);
+    return msg;
+  }
   const texts = {
     title: `${head(1)}Hey <@${session.userId}>! Let's schedule your meeting.\n\n📝 **What's the meeting title/topic?**\n_(e.g., "Team Standup")_\n\n_Type \`cancel\` to exit_`,
     date: `${head(2)}Topic: **${session.title}**\n\n📆 **When is the meeting?**\n• \`today\`\n• \`tomorrow\`\n• \`DD/MM\` or \`DD/MM/YYYY\`\n\n_Type \`cancel\` to exit_`,
-    start_time: `${head(3)}Topic: **${session.title}**\nDate: **${d}**\n\n⏰ **START time? (IST)** • \`8 PM\` • \`8:30 PM\` • \`20:00\`\n\n_Type \`cancel\` to exit_`,
-    end_time: `${head(4)}Topic: **${session.title}**\nDate: **${d}**\nStart: **${ft(session.start)} IST**\n\n⏰ **END time? (IST)** • \`10 PM\` • \`22:00\`\n\n_Type \`cancel\` to exit_`,
-    channel: `${head(5)}Topic: **${session.title}**\nDate: **${d}**\nTime: **${ft(session.start)} - ${ft(session.end)} IST**\n\n📍 **Which voice channel?**\n${(session.vcList || VOICE_CHANNELS).map((c, i) => `• \`${i + 1}\` - ${c.name}`).join('\n')}\n\n_Type \`cancel\` to exit_`,
   };
   return wizardSend(session, channel, texts[session.step] || texts.title);
 }
@@ -620,9 +844,97 @@ async function handleInteraction(i) {
     if (!i) return false;
     const isBtn = typeof i.isButton === 'function' ? i.isButton() : false;
     const isModal = typeof i.isModalSubmit === 'function' ? i.isModalSubmit() : i.customId === 'schedule_modal';
+    const isSelect = typeof i.isStringSelectMenu === 'function' ? i.isStringSelectMenu() : false;
     if (isModal && i.customId === 'schedule_modal') { handled = true; return await handleModalSubmit(i); }
-    if (!isBtn && !i.customId) return false;
     const id = String(i.customId || '');
+
+    if (id.startsWith('mw:')) {
+      handled = true;
+      const userId = i.user?.id;
+      const session = userId ? wizards.get(userId) : null;
+      const parts = id.split(':'); // mw, mws|mwe|ch, ...
+      if (!session) {
+        await safeReply(i, { content: '❌ This scheduling session expired. Start again.', flags: EPH });
+        return true;
+      }
+      if (session.userId !== userId) {
+        await safeReply(i, { content: '❌ This is not your scheduling session.', flags: EPH });
+        return true;
+      }
+
+      // channel picker
+      if (parts[1] === 'ch') {
+        if (session.step !== 'channel') { await safeReply(i, { content: '❌ This step is no longer active.', flags: EPH }); return true; }
+        session.lastActivity = Date.now();
+        armWizardTimer(userId, session);
+        if (isBtn && parts[2] === 'cancel') {
+          await abortWizard(userId, i.channel);
+          try { await safeUpdate(i, { content: '❌ Meeting scheduling cancelled.', components: [] }); } catch { /* already deleted */ }
+          return true;
+        }
+        if (isSelect && parts[2] === 'pick') {
+          const vcList = session.vcList || await voiceChannelsForGuild(i.guild);
+          const vc = resolveVoiceChannel(i.values[0], vcList);
+          if (!vc) { await safeReply(i, { content: '❌ Invalid channel. Try again.', flags: EPH }); return true; }
+          await safeUpdate(i, { content: `✅ Channel: **${vc.name}**`, components: [] });
+          await completeWizard({ guild: i.guild, channel: i.channel, author: i.user }, userId, session, vc);
+          return true;
+        }
+        return true;
+      }
+
+      const which = parts[1] === 'mwe' ? 'end' : 'start';
+      const expectedStep = which === 'end' ? 'end_time' : 'start_time';
+      if (session.step !== expectedStep) {
+        await safeReply(i, { content: '❌ This step is no longer active.', flags: EPH });
+        return true;
+      }
+      session.lastActivity = Date.now();
+      armWizardTimer(userId, session);
+
+      if (isSelect) {
+        const d = getTimeDraft(session, which);
+        const field = parts[2];
+        if (field === 'hour') d.hour = i.values[0];
+        else if (field === 'minute') d.minute = i.values[0];
+        else if (field === 'ampm') d.ampm = i.values[0];
+        await safeUpdate(i, { content: timePickerText(session, which), components: timePickerComponents(session, which) });
+        return true;
+      }
+      if (isBtn && parts[2] === 'cancel') {
+        await abortWizard(userId, i.channel);
+        try { await safeUpdate(i, { content: '❌ Meeting scheduling cancelled.', components: [] }); } catch { /* already deleted */ }
+        return true;
+      }
+      if (isBtn && parts[2] === 'save') {
+        const t = draftToTime(getTimeDraft(session, which));
+        const ft = (x) => `${x.hour % 12 || 12}:${String(x.minute).padStart(2, '0')} ${x.hour >= 12 ? 'PM' : 'AM'}`;
+        if (which === 'start') {
+          session.start = t;
+          session.step = 'end_time';
+          await safeUpdate(i, { content: `✅ Start time: **${ft(t)} IST**`, components: [] });
+          await wizardPrompt(session, i.channel);
+          return true;
+        } else {
+          if (session.start) {
+            const startM = session.start.hour * 60 + session.start.minute;
+            const endM = t.hour * 60 + t.minute;
+            if (endM <= startM) {
+              await safeReply(i, { content: '❌ End time must be after start time. Pick a later time.', flags: EPH });
+              return true;
+            }
+          }
+          session.end = t;
+          session.step = 'channel';
+          await safeUpdate(i, { content: `✅ End time: **${ft(t)} IST**`, components: [] });
+          await wizardPrompt(session, i.channel);
+          return true;
+        }
+      }
+      return true;
+    }
+
+    if (!isBtn && !isSelect && !i.customId) return false;
     if (id === 'schedule_meeting') {
       handled = true;
       await i.showModal(buildScheduleModal(await voiceChannelsForGuild(i.guild)));
@@ -707,8 +1019,8 @@ async function handleVoiceState(oldState, newState) {
     for (const m of meetings.values()) { // (a) scheduled: switch = leave old + join new
       if (m.channelId !== oldCh && m.channelId !== newCh) continue;
       if (!(m.started || m.extended || !m.endedHandled || now >= m.startAt - PRE_START_TRACK_MS)) continue;
-      if (newCh === m.channelId && oldCh !== m.channelId) openSession(m.attendees, userId, name, now);
-      if (oldCh === m.channelId && newCh !== m.channelId) closeSession(m.attendees, userId, now);
+      if (newCh === m.channelId && oldCh !== m.channelId) { openSession(m.attendees, userId, name, now); await dbRecordJoin(m, userId, name, now); }
+      if (oldCh === m.channelId && newCh !== m.channelId) { closeSession(m.attendees, userId, now); await dbRecordLeave(m, userId, now); }
     }
     if (newCh === config.loungeVcId && oldCh !== config.loungeVcId) { // (b) lounge join
       if (!lounge) lounge = {

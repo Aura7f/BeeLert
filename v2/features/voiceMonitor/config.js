@@ -4,6 +4,12 @@ const rootConfig = require('../../config');
 const { getClient, isConfigured } = require('../../db');
 
 const CLAN_VC_COLUMNS = { AURA: 'aura_vc_id', BELMONT: 'belmont_vc_id', LUMINA: 'lumina_vc_id', SHADASTRIA: 'shadastria_vc_id' };
+const CLAN_DEFS = [
+  { key: 'AURA', name: 'AURA', emoji: '🟢' },
+  { key: 'BELMONT', name: 'BELMONT', emoji: '🔵' },
+  { key: 'LUMINA', name: 'LUMINA', emoji: '🟣' },
+  { key: 'SHADASTRIA', name: 'SHADASTRIA', emoji: '🟠' },
+];
 
 let cfg = null;
 
@@ -66,11 +72,14 @@ async function loadDatabaseConfig(supabaseClient) {
     if (row.cron_schedule) cfg.reportCron = String(row.cron_schedule).trim();
 
     // Override per-clan channels, then rebuild the CHANNEL_TO_CLAN map.
-    cfg.clans = cfg.clans.map((clan) => {
-      const col = CLAN_VC_COLUMNS[clan.key];
-      const channelId = col && row[col] ? String(row[col]).trim() : clan.channelId;
-      return { ...clan, channelId };
-    });
+    // Seed missing clans from CLAN_DEFS so DB-only config (no *_VC_ID env) works.
+    const existingByKey = new Map((cfg.clans || []).map((c) => [c.key, c]));
+    cfg.clans = CLAN_DEFS.map((def) => {
+      const existing = existingByKey.get(def.key) || {};
+      const col = CLAN_VC_COLUMNS[def.key];
+      const channelId = String((col && row[col]) || existing.channelId || '').trim();
+      return { ...def, ...existing, key: def.key, name: existing.name || def.name, emoji: existing.emoji || def.emoji, channelId };
+    }).filter((c) => c.channelId);
     rebuildMaps();
     console.log('[VoiceMonitor] Loaded config override from Supabase voice_monitor_config');
   } catch (err) {

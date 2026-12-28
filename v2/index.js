@@ -49,7 +49,7 @@ if (config.httpEnabled) {
   httpServer = httpModule.startServer(app, config.port);
   if (config.keepAliveUrl) {
     const pingUrl = `${config.keepAliveUrl.replace(/\/+$/, '')}/ping`;
-    setInterval(() => fetch(pingUrl, { headers: { 'User-Agent': 'BeeLertV2-KeepAlive/1.0' } }).catch(() => {}), 10 * 60 * 1000).unref?.();
+    setInterval(() => fetch(pingUrl, { headers: { 'User-Agent': 'BeeLertV2-KeepAlive/1.0' } }).catch(() => { }), 10 * 60 * 1000).unref?.();
     console.log(`[KeepAlive] self-pinger -> ${pingUrl} every 10 min`);
   }
 } else {
@@ -107,8 +107,9 @@ client.once(Events.ClientReady, async () => {
 client.on(Events.InteractionCreate, async (interaction) => {
   if (!markSeen(interaction.id)) return;
   try {
-    if (interaction.isButton() || interaction.isModalSubmit()) {
+    if (interaction.isButton() || interaction.isModalSubmit() || interaction.isStringSelectMenu()) {
       if (await meetings.handleInteraction(interaction)) return;
+      if (await personalReminders.handleInteraction(interaction)) return;
     }
     if (interaction.isChatInputCommand() && interaction.commandName === 'testdm') {
       const pairs = progressReminder.getPairs();
@@ -124,7 +125,7 @@ client.on(Events.InteractionCreate, async (interaction) => {
         }
         await target.send(
           `⏰ **Daily Progress Reminder!**\n\nYou haven't posted today's progress yet — head to <#${pairs[0].communityProgressChannelId}> and share your update! 📝`,
-        ).catch(() => {});
+        ).catch(() => { });
         await interaction.editReply(`Sent a reminder DM to ${target}.`);
         return;
       }
