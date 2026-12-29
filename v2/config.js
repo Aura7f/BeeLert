@@ -21,6 +21,14 @@ const welcomeChannelIds = str(
   process.env.WELCOME_CHANNEL_IDS || process.env.WELCOME_CHANNEL_ID,
 ).split(',').map((s) => s.trim()).filter(Boolean);
 
+// Festival wish channels: comma-separated list allowed so the daily
+// festival greeting can post in several servers/channels at once, e.g.
+// FESTIVAL_CHANNEL_ID=111,222 (FESTIVAL_CHANNEL_IDS also accepted).
+// Empty = fall back to CHANNEL_ID (general channel).
+const festivalChannelIds = str(
+  process.env.FESTIVAL_CHANNEL_IDS || process.env.FESTIVAL_CHANNEL_ID,
+).split(',').map((s) => s.trim()).filter(Boolean);
+
 // Meeting summary channel: scheduled-meeting reports AND voice-monitor daily
 // report both post here (owner decision — no separate REPORT_CHANNEL_ID).
 const meetingSummaryChannelId = str(process.env.MEETING_SUMMARY_CHANNEL_ID);
@@ -55,6 +63,10 @@ const config = {
   generalChannelId: str(process.env.CHANNEL_ID),
   // Deploy/startup announcement channel (defaults to general channel).
   startupChannelId: str(process.env.STARTUP_CHANNEL_ID || process.env.CHANNEL_ID),
+  // Festival wishes only: first value (back-compat) + full list. Empty list
+  // means wishes fall back to generalChannelId (see features/wishes.js).
+  festivalChannelId: festivalChannelIds[0] || '',
+  festivalChannelIds,
   geminiChannelId: str(process.env.GEMINI_CHANNEL_ID),
   welcomeChannelId: welcomeChannelIds[0] || '',
   welcomeChannelIds,

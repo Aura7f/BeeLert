@@ -82,19 +82,38 @@ async function runBirthdayWishes(client, channelOverride) {
   return posted;
 }
 
+// Festival wish channels: FESTIVAL_CHANNEL_ID(S) list (multi-channel
+// allowed), falling back to the general CHANNEL_ID when unset. Deduped;
+// unfetchable channels are skipped (one bad ID never blocks the rest).
+async function festivalChannels() {
+  if (!clientRef) return [];
+  const configured = config.festivalChannelIds?.length ? config.festivalChannelIds : [config.generalChannelId];
+  const ids = [...new Set(configured.map((id) => String(id).trim()).filter(Boolean))];
+  const channels = [];
+  for (const id of ids) {
+    const ch = await clientRef.channels.fetch(id).catch(() => clientRef.channels.cache?.get?.(id) || null);
+    if (ch) channels.push(ch);
+  }
+  return channels;
+}
+
 async function runFestivalWishes(client, channelOverride) {
   clientRef = client || clientRef;
-  const channel = channelOverride || (await generalChannel());
-  if (!channel) return 0;
+  const festivals = await festivalsToday();
+  if (!festivals.length) return 0;
+  const channels = channelOverride ? [channelOverride] : await festivalChannels();
+  if (!channels.length) return 0;
   let posted = 0;
-  for (const f of await festivalsToday()) {
+  for (const f of festivals) {
     const emoji = f.emoji || '🎉';
-    const payload = { content: `<@&${config.clanRoleId}> ${emoji} Happy ${f.name}!\n\nWishing everyone a wonderful ${f.name} 🎉` };
-    if (f.pic_url) payload.files = [f.pic_url];
-    await channel.send(payload).catch((e) => console.warn('[Wishes] festival send:', e.message));
-    posted++;
+    for (const channel of channels) {
+      const payload = { content: `${emoji} Happy ${f.name}!\n\nWishing everyone a wonderful ${f.name} 🎉` };
+      if (f.pic_url) payload.files = [f.pic_url];
+      try { await channel.send(payload); posted++; }
+      catch (e) { console.warn('[Wishes] festival send:', e.message); }
+    }
   }
-  if (posted) console.log(`[Wishes] Posted ${posted} festival wish(es)`);
+  if (posted) console.log(`[Wishes] Posted ${posted} festival wish(es) across ${channels.length} channel(s)`);
   return posted;
 }
 

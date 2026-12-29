@@ -22,8 +22,10 @@ points, clan-status audio, dashboards, Cloudflare worker) is archived in
    voice channels dynamically. Summary posts still go to the single
    `MEETING_SUMMARY_CHANNEL_ID`.
 4. **Birthday wishes** — daily 07:00 IST, template greeting (`users.birthday` + `users.discord_user_id` columns; legacy `birthdays` table as fallback).
-5. **Festival wishes** — daily 08:00 IST, template greeting; dates come from
-   the `festivals` table (seed dates via portal DB — no AI calendar fetch).
+5. **Festival wishes** — daily 08:00 IST, template greeting (no user/role
+   tag); dates come from the `festivals` table (seed dates via portal DB —
+   no AI calendar fetch). Posts to `FESTIVAL_CHANNEL_ID`/`FESTIVAL_CHANNEL_IDS`
+   (comma-separated, multiple allowed); falls back to `CHANNEL_ID` when unset.
    AI is used only by AI chat.
 6. **Welcome** — tags the new member in the welcome channel on join (no auto role).
 7. **Prefix commands** — `!help`, `!status`, `!checkbirthday`,
