@@ -1,4 +1,4 @@
-// Birthday wishes (daily 07:00 IST) + festival wishes (daily 08:00 IST).
+// Birthday wishes (daily 07:00 IST) + festival wishes (daily 06:00 IST).
 // No AI here (AI is used only by AI chat): greetings are templates and
 // festival dates come from the bot.festivals table (seeded via portal DB).
 // Birthdays live on the Auraa user row (users.birthday + users.discord_user_id,
@@ -130,10 +130,10 @@ async function checkBirthdays(client, channel) {
 function init(client) {
   clientRef = client;
   cron.schedule('0 7 * * *', () => runBirthdayWishes(client).catch((e) => console.error('[Wishes] birthday cron:', e.message)), { timezone: 'Asia/Kolkata' });
-  cron.schedule('0 8 * * *', () => runFestivalWishes(client).catch((e) => console.error('[Wishes] festival cron:', e.message)), { timezone: 'Asia/Kolkata' });
+  cron.schedule('0 6 * * *', () => runFestivalWishes(client).catch((e) => console.error('[Wishes] festival cron:', e.message)), { timezone: 'Asia/Kolkata' });
   setTimeout(() => runBirthdayWishes(client).catch(() => {}), 5000).unref?.();
   setTimeout(() => runFestivalWishes(client).catch(() => {}), 7000).unref?.();
-  console.log('[Wishes] Birthday (07:00) + festival (08:00) schedulers started (DB dates, template greetings)');
+  console.log('[Wishes] Birthday (07:00) + festival (06:00) schedulers started (DB dates, template greetings)');
 }
 
 module.exports = { init, runBirthdayWishes, runFestivalWishes, checkBirthdays, listBirthdays };
