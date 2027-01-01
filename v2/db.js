@@ -18,7 +18,11 @@ function getClient() {
     const { createClient } = require('@supabase/supabase-js');
     const options = { auth: { persistSession: false } };
     if (typeof globalThis.WebSocket === 'undefined') {
-      try { options.global = { WebSocket: require('ws') }; } catch { /* realtime unused */ }
+      try {
+        const ws = require('ws');
+        globalThis.WebSocket = ws;
+        options.realtime = { transport: ws };
+      } catch { /* realtime unused */ }
     }
     client = createClient(url, key, options);
     console.log(`[DB] Supabase client ready (${projectHost() || 'unknown project'})`);
